@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import unittest
 
-from converter.structure import suggest_markdown_structure
+from converter.structure import (
+    ROLE_LABELS,
+    STYLE_SPECS,
+    MarkdownLine,
+    apply_markdown_style,
+    classify_markdown_lines,
+    suggest_markdown_structure,
+)
 
 
 class StructureSuggestionTests(unittest.TestCase):
@@ -187,6 +194,97 @@ class StructureSuggestionTests(unittest.TestCase):
                 if first == sample:
                     self.assertEqual(first_notes, [])
 
+    def test_dense_text_without_blank_lines_detects_headings_and_lists(self) -> None:
+        source = (
+            "Project Plan\n"
+            "This document explains the plan.\n"
+            "Goals\n"
+            "* first goal\n"
+            "* second goal\n"
+            "Action Items\n"
+            "1) Call Bob\n"
+            "2) Send email\n"
+        )
+        expected = (
+            "# Project Plan\n\n"
+            "This document explains the plan.\n\n"
+            "## Goals\n\n"
+            "- first goal\n- second goal\n\n"
+            "## Action Items\n\n"
+            "1. Call Bob\n2. Send email\n"
+        )
+        result, notes = suggest_markdown_structure(source, "txt")
+        self.assertEqual(result, expected)
+        self.assertEqual(notes, ["detected 3 headings", "formatted 4 list items"])
+
+        # Running the suggestion again on the dense source output is a no-op.
+        again, again_notes = suggest_markdown_structure(result, "txt")
+        self.assertEqual(again, result)
+        self.assertEqual(again_notes, [])
+
+    def test_uniformly_space_indented_text_is_dedented_and_structured(self) -> None:
+        source = (
+            "   Project Plan\n\n"
+            "   This document explains the plan.\n\n"
+            "   Goals\n\n"
+            "   * first goal\n"
+            "   * second goal\n\n"
+            "   Action Items\n\n"
+            "   1) Call Bob\n"
+            "   2) Send email\n"
+        )
+        expected = (
+            "# Project Plan\n\n"
+            "This document explains the plan.\n\n"
+            "## Goals\n\n"
+            "- first goal\n- second goal\n\n"
+            "## Action Items\n\n"
+            "1. Call Bob\n2. Send email\n"
+        )
+        result, notes = suggest_markdown_structure(source, "txt")
+        self.assertEqual(result, expected)
+        self.assertEqual(notes, ["detected 3 headings", "formatted 4 list items"])
+
+        # Relative indentation between lines is preserved after dedenting.
+        nested = "  PLAN\n\n  * top\n    * nested\n"
+        result, notes = suggest_markdown_structure(nested, "txt")
+        self.assertEqual(result, "# PLAN\n\n- top\n  - nested\n")
+        self.assertEqual(notes, ["detected 1 heading", "formatted 2 list items"])
+
+        tabbed = "\tTitle\n\n\t- one\n"
+        result, notes = suggest_markdown_structure(tabbed, "txt")
+        self.assertEqual(result, "# Title\n\n- one\n")
+        self.assertEqual(notes, ["detected 1 heading"])
+
+    def test_indented_and_unindented_documents_suggest_identically(self) -> None:
+        unindented = (
+            "Project Plan\n\n"
+            "This document explains the plan.\n\n"
+            "Goals\n\n"
+            "* first goal\n"
+            "* second goal\n"
+        )
+        indented = "\n".join(
+            "    " + line if line else line for line in unindented.split("\n")
+        )
+        self.assertEqual(
+            suggest_markdown_structure(indented, "txt"),
+            suggest_markdown_structure(unindented, "txt"),
+        )
+
+    def test_dense_idempotence_samples(self) -> None:
+        samples = [
+            "Project Plan\nThis document explains the plan.\nGoals\n* first goal\n* second goal\nAction Items\n1) Call Bob\n2) Send email\n",
+            "   Project Plan\n\n   Intro.\n\n   Goals\n\n   * one\n   * two\n",
+            "PROJECT PLAN\nThis document explains the plan.\nGOALS\n* first goal\n* second goal\n",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample[:24]):
+                first, _first_notes = suggest_markdown_structure(sample, "txt")
+                second, second_notes = suggest_markdown_structure(first, "txt")
+                self.assertEqual(second, first)
+                self.assertEqual(second_notes, [])
+
     def test_source_format_is_informational(self) -> None:
         source = "TITLE\n\nBody text.\n"
         txt_result = suggest_markdown_structure(source, "txt")
@@ -194,6 +292,142 @@ class StructureSuggestionTests(unittest.TestCase):
         docx_result = suggest_markdown_structure(source, "docx")
         self.assertEqual(txt_result, md_result)
         self.assertEqual(txt_result, docx_result)
+
+    def test_classify_markdown_lines_roles_and_labels(self) -> None:
+        text = (
+            "# Title\n\n"
+            "## Heading\n"
+            "### Subheading\n"
+            "**bold**\n"
+            "*italic*\n"
+            "`code`\n"
+            "- bullet\n"
+            "1. numbered\n"
+            "> quote\n"
+            "| A | B |\n"
+            "| --- | --- |\n"
+            "| 1 | 2 |\n"
+            "---\n"
+            "```\n"
+            "x = 1\n"
+            "```\n"
+            "plain"
+        )
+        lines = classify_markdown_lines(text)
+        self.assertEqual(
+            [line.role for line in lines],
+            [
+                "title", "blank",
+                "heading", "subheading", "bold", "italic", "code",
+                "bullet", "numbered", "quote",
+                "table", "table", "table",
+                "rule",
+                "code", "code", "code",
+                "paragraph",
+            ],
+        )
+        self.assertTrue(all(isinstance(line, MarkdownLine) for line in lines))
+        self.assertEqual([line.number for line in lines], list(range(1, 19)))
+        self.assertEqual(lines[0].text, "# Title")
+        self.assertEqual(lines[0].label, "Title")
+        self.assertEqual(lines[17].label, "Text")
+        self.assertEqual(lines[17].text, "plain")
+        self.assertEqual(ROLE_LABELS["paragraph"], "Text")
+        self.assertEqual(ROLE_LABELS["code"], "Code")
+        self.assertEqual(classify_markdown_lines(""), [])
+
+    def test_apply_markdown_style_for_every_style(self) -> None:
+        base = "alpha\nbeta\ngamma\n"
+        cases = {
+            "title": "# alpha\nbeta\ngamma\n",
+            "heading": "## alpha\nbeta\ngamma\n",
+            "subheading": "### alpha\nbeta\ngamma\n",
+            "bold": "**alpha**\nbeta\ngamma\n",
+            "italic": "*alpha*\nbeta\ngamma\n",
+            "code": "`alpha`\nbeta\ngamma\n",
+            "bullet": "- alpha\nbeta\ngamma\n",
+            "numbered": "1. alpha\nbeta\ngamma\n",
+            "quote": "> alpha\nbeta\ngamma\n",
+            "codeblock": "```\nalpha\n```\nbeta\ngamma\n",
+            "plain": "alpha\nbeta\ngamma\n",
+        }
+        self.assertEqual(set(cases), {key for key, _label, _tooltip in STYLE_SPECS})
+        for style, expected in cases.items():
+            with self.subTest(style=style):
+                self.assertEqual(apply_markdown_style(base, [1], style), expected)
+
+    def test_apply_markdown_style_strips_markers_and_renumbers(self) -> None:
+        source = (
+            "alpha\n"
+            "\n"
+            "beta\n"
+            "gamma\n"
+        )
+        self.assertEqual(
+            apply_markdown_style(source, [1, 2, 3, 4], "numbered"),
+            "1. alpha\n\n2. beta\n3. gamma\n",
+        )
+        self.assertEqual(
+            apply_markdown_style("intro\n1. one\n2. two\n", [2, 3], "numbered"),
+            "intro\n1. one\n2. two\n",
+        )
+
+        marked = "# Old Title\n- **item**\n> `quoted`\n"
+        self.assertEqual(
+            apply_markdown_style(marked, [1, 2, 3], "plain"),
+            "Old Title\nitem\nquoted\n",
+        )
+        self.assertEqual(
+            apply_markdown_style(marked, [1], "bullet"),
+            "- Old Title\n- **item**\n> `quoted`\n",
+        )
+        self.assertEqual(
+            apply_markdown_style(marked, [2], "heading"),
+            "# Old Title\n## item\n> `quoted`\n",
+        )
+        # Blank lines and missing selections leave text untouched.
+        self.assertEqual(apply_markdown_style(source, [2], "bold"), source)
+        self.assertEqual(apply_markdown_style(source, [], "bold"), source)
+        self.assertEqual(apply_markdown_style("", [1], "bold"), "")
+
+    def test_apply_markdown_style_codeblock_wraps_and_toggles(self) -> None:
+        wrapped = apply_markdown_style("alpha\nbeta\ngamma\n", [1, 2], "codeblock")
+        self.assertEqual(wrapped, "```\nalpha\nbeta\n```\ngamma\n")
+        self.assertEqual(
+            apply_markdown_style(wrapped, [1, 2, 3], "codeblock"),
+            "alpha\nbeta\ngamma\n",
+        )
+        self.assertEqual(
+            apply_markdown_style(wrapped, [2], "codeblock"),
+            "alpha\nbeta\ngamma\n",
+        )
+        # Trailing newline structure is preserved when wrapping at the end.
+        self.assertEqual(
+            apply_markdown_style("alpha\nbeta", [2], "codeblock"),
+            "alpha\n```\nbeta\n```",
+        )
+
+    def test_apply_markdown_style_is_idempotent_and_rejects_unknown(self) -> None:
+        for key, _label, _tooltip in STYLE_SPECS:
+            if key == "codeblock":
+                continue
+            with self.subTest(style=key):
+                once = apply_markdown_style("some text\n", [1], key)
+                twice = apply_markdown_style(once, [1], key)
+                self.assertEqual(twice, once)
+        with self.assertRaises(ValueError):
+            apply_markdown_style("some text\n", [1], "bogus")
+
+    def test_dense_suggestion_then_line_styles_round_trip(self) -> None:
+        source = "Project Plan\nThis document explains the plan.\nGoals\n* one\n* two\n"
+        suggested, _notes = suggest_markdown_structure(source, "txt")
+        self.assertTrue(suggested.startswith("# Project Plan\n\n"))
+        roles = [line.role for line in classify_markdown_lines(suggested)]
+        self.assertEqual(roles[0], "title")
+        self.assertIn("heading", roles)
+        self.assertIn("bullet", roles)
+        # Restyling a line to the same style keeps the suggestion stable.
+        self.assertEqual(apply_markdown_style(suggested, [1], "title"), suggested)
 
 
 if __name__ == "__main__":

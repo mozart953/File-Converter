@@ -20,10 +20,11 @@ from PySide6.QtCore import (
     Qt,
     QUrl,
 )
-from PySide6.QtGui import QDropEvent
+from PySide6.QtGui import QDropEvent, QTextCursor
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from converter.core import TargetFormat
+from converter.structure import STYLE_SPECS
 from converter.ui import DropZone, MainWindow
 
 
@@ -590,6 +591,25 @@ class OutputFolderUiTests(UiTestBase):
 
 
 class EditorUiTests(UiTestBase):
+    def _select_panel_lines(self, win, numbers: list[int]) -> None:
+        win.line_list.clearSelection()
+        items = []
+        for number in numbers:
+            for row in range(win.line_list.count()):
+                item = win.line_list.item(row)
+                if item.data(Qt.ItemDataRole.UserRole) == number:
+                    items.append(item)
+                    break
+        for item in items:
+            item.setSelected(True)
+        self.app.processEvents()
+
+    def _panel_selected_numbers(self, win) -> list[int]:
+        return sorted(
+            int(item.data(Qt.ItemDataRole.UserRole))
+            for item in win.line_list.selectedItems()
+        )
+
     def test_edit_button_state_follows_selection(self) -> None:
         first = self.write("one.txt", "one")
         second = self.write("two.md", "# Two\n")
@@ -1276,6 +1296,215 @@ class EditorUiTests(UiTestBase):
             self.app.processEvents()
         self.assertFalse(self.window.isVisible())
         self.assertFalse(self.window.editor_window.isVisible())
+
+    def test_style_panel_shows_suggested_structure_and_syncs_selection(self) -> None:
+        source = self.write(
+            "dense.txt",
+            "Project Plan\n"
+            "This document explains the plan.\n"
+            "Goals\n"
+            "* first goal\n"
+            "* second goal\n"
+            "Action Items\n"
+            "1) Call Bob\n"
+            "2) Send email\n",
+        )
+        suggested = (
+            "# Project Plan\n\n"
+            "This document explains the plan.\n\n"
+            "## Goals\n\n"
+            "- first goal\n- second goal\n\n"
+            "## Action Items\n\n"
+            "1. Call Bob\n2. Send email\n"
+        )
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("dense.txt")
+        win = self.editor_window()
+        self.assertEqual(win.editor.toPlainText(), suggested)
+        self.assertEqual(win.editor_splitter.widget(0), win.editor)
+        self.assertEqual(win.editor_splitter.widget(1), win.style_panel)
+        self.assertEqual(
+            set(win.style_buttons), {key for key, _label, _tip in STYLE_SPECS}
+        )
+        self.assertTrue(all(win.style_buttons[key].isEnabled() for key in win.style_buttons))
+        self.assertTrue(win.line_list.isEnabled())
+        self.assertEqual(
+            win.line_list.count(), len(suggested.split("\n"))
+        )
+        self.assertEqual(
+            [
+                win.line_list.item(row).data(Qt.ItemDataRole.UserRole)
+                for row in range(win.line_list.count())
+            ],
+            list(range(1, len(suggested.split("\n")) + 1)),
+        )
+        expected_roles = {1: "Title", 5: "Heading", 7: "Bullet", 12: "Numbered"}
+        for number, label in expected_roles.items():
+            with self.subTest(line=number):
+                item = win.line_list.item(number - 1)
+                self.assertIn(label, item.text())
+                self.assertIn(f"Line {number} · {label}", item.toolTip())
+        self.assertIn("# Project Plan", win.line_list.item(0).toolTip())
+        self.assertEqual(win.style_info.text(), "Line 1 · Title")
+
+        # Selecting a panel line moves the editor cursor and selects its text.
+        self._select_panel_lines(win, [5])
+        cursor = win.editor.textCursor()
+        self.assertEqual(cursor.blockNumber(), 4)
+        self.assertEqual(cursor.selectedText(), "## Goals")
+        self.assertEqual(win.style_info.text(), "Line 5 · Heading")
+
+        # Multi-line panel selection selects both lines in the editor.
+        self._select_panel_lines(win, [7, 8])
+        cursor = win.editor.textCursor()
+        self.assertEqual(cursor.blockNumber(), 7)
+        self.assertIn("- first goal", cursor.selectedText())
+        self.assertIn("- second goal", cursor.selectedText())
+        self.assertEqual(win.style_info.text(), "2 lines selected · first: Bullet")
+
+        # Moving the editor cursor selects the matching row in the panel.
+        document = win.editor.document()
+        win.editor.setTextCursor(QTextCursor(document.findBlockByNumber(11)))
+        self.app.processEvents()
+        self.assertEqual(self._panel_selected_numbers(win), [12])
+        self.assertEqual(win.style_info.text(), "Line 12 · Numbered")
+
+    def test_style_panel_applies_style_marks_edited_and_undo(self) -> None:
+        source = self.write(
+            "styles.md", "# Notes\n\nA body paragraph.\n\n- first\n- second\n"
+        )
+        self.window._on_files_dropped([str(source)])
+        self.assertEqual(self.row_for("styles.md")[2], "Already Markdown — kept as is")
+        self.open_editor("styles.md")
+        win = self.editor_window()
+        key = self.window._selected_keys()[0]
+        self.assertNotIn(key, self.window._edits)
+        self.assertEqual(win.line_list.count(), 7)
+        self.assertIn("Title", win.line_list.item(0).text())
+        self.assertIn("Text", win.line_list.item(2).text())
+        self.assertIn("Bullet", win.line_list.item(4).text())
+        self.assertIn("Bullet", win.line_list.item(5).text())
+        self.assertTrue(win.style_buttons["heading"].isEnabled())
+        self.assertTrue(win.line_list.isEnabled())
+
+        self._select_panel_lines(win, [3])
+        win.style_buttons["heading"].click()
+        self.app.processEvents()
+        styled = "# Notes\n\n## A body paragraph.\n\n- first\n- second\n"
+        self.assertEqual(win.editor.toPlainText(), styled)
+        self.assertEqual(self.window._edits[key], styled)
+        self.assertEqual(self.row_for("styles.md")[2], "Edited — save as MD")
+        self.assertIn("Edited —", win.info_label.text())
+        self.assertTrue(win.reset_btn.isEnabled())
+        self.assertIn("Heading", win.line_list.item(2).text())
+        self.assertEqual(win.style_info.text(), "Line 3 · Heading")
+        self.assertEqual(win.editor.textCursor().blockNumber(), 2)
+
+        # Undo restores the original text and clears the dirty state.
+        win.editor.undo()
+        self.app.processEvents()
+        original = "# Notes\n\nA body paragraph.\n\n- first\n- second\n"
+        self.assertEqual(win.editor.toPlainText(), original)
+        self.assertNotIn(key, self.window._edits)
+        self.assertEqual(self.row_for("styles.md")[2], "Already Markdown — kept as is")
+        self.assertIn("Text", win.line_list.item(2).text())
+
+        # Numbered applies to a multi-line selection and renumbers from 1.
+        self._select_panel_lines(win, [5, 6])
+        win.style_buttons["numbered"].click()
+        self.app.processEvents()
+        numbered = "# Notes\n\nA body paragraph.\n\n1. first\n2. second\n"
+        self.assertEqual(win.editor.toPlainText(), numbered)
+        self.assertEqual(self.window._edits[key], numbered)
+        self.assertIn("Numbered", win.line_list.item(4).text())
+        self.assertEqual(win.style_info.text(), "Line 5 · Numbered")
+        self.assertEqual(self._panel_selected_numbers(win), [5])
+
+        # Plain strips the heading marker and updates the row role.
+        self._select_panel_lines(win, [1])
+        win.style_buttons["plain"].click()
+        self.app.processEvents()
+        self.assertEqual(
+            win.editor.toPlainText(),
+            "Notes\n\nA body paragraph.\n\n1. first\n2. second\n",
+        )
+        self.assertEqual(win.style_info.text(), "Line 1 · Text")
+        self.assertIn("Text", win.line_list.item(0).text())
+
+    def test_style_panel_blocked_read_only_reset_and_empty_states(self) -> None:
+        txt = self.write("Report.txt", "plain report")
+        md = self.write("Report.md", "# Report\n\nSome body.\n")
+        self.window._on_files_dropped([str(txt), str(md)])
+        self.open_editor("Report.md")
+        win = self.editor_window()
+        key = self.window._selected_keys()[0]
+        self.assertTrue(
+            all(button.isEnabled() for button in win.style_buttons.values())
+        )
+        self.assertTrue(win.line_list.isEnabled())
+
+        # Selecting the skipped duplicate empties and disables the panel.
+        self.select_row(self.row_index("Report.txt"))
+        self.app.processEvents()
+        self.assertTrue(win.editor.isReadOnly())
+        self.assertEqual(win.line_list.count(), 0)
+        self.assertFalse(win.line_list.isEnabled())
+        self.assertFalse(any(b.isEnabled() for b in win.style_buttons.values()))
+        self.assertEqual(win.style_info.text(), "No lines to style.")
+
+        # Selecting the editable Markdown file again repopulates the panel.
+        self.select_row(self.row_index("Report.md"))
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# Report\n\nSome body.\n")
+        self.assertGreater(win.line_list.count(), 0)
+        self.assertTrue(win.line_list.isEnabled())
+        self.assertTrue(
+            all(button.isEnabled() for button in win.style_buttons.values())
+        )
+        self.assertIn("Title", win.line_list.item(0).text())
+
+        # While a conversion is running the editor is read-only: style buttons
+        # are disabled but the line list still shows the structure.
+        self.window._worker = mock.Mock()
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertTrue(win.editor.isReadOnly())
+        self.assertFalse(any(b.isEnabled() for b in win.style_buttons.values()))
+        self.assertTrue(win.line_list.isEnabled())
+        win.apply_style("heading")  # read-only: must not change anything
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# Report\n\nSome body.\n")
+        self.window._worker = None
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertFalse(win.editor.isReadOnly())
+        self.assertTrue(
+            all(button.isEnabled() for button in win.style_buttons.values())
+        )
+
+        # Reset restores the generated preview and refreshes the line list.
+        self._select_panel_lines(win, [3])
+        win.style_buttons["heading"].click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# Report\n\n## Some body.\n")
+        self.assertEqual(self.window._edits[key], "# Report\n\n## Some body.\n")
+        win.reset_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# Report\n\nSome body.\n")
+        self.assertNotIn(key, self.window._edits)
+        self.assertIn("Text", win.line_list.item(2).text())
+        self.assertEqual(win.style_info.text(), "Line 1 · Title")
+        self.assertTrue(
+            all(button.isEnabled() for button in win.style_buttons.values())
+        )
+
+        # Clearing all editor text clears and disables the line list too.
+        win.editor.setPlainText("")
+        self.app.processEvents()
+        self.assertEqual(win.line_list.count(), 0)
+        self.assertFalse(win.line_list.isEnabled())
+        self.assertFalse(any(b.isEnabled() for b in win.style_buttons.values()))
+        self.assertEqual(win.style_info.text(), "No lines to style.")
 
 
 if __name__ == "__main__":

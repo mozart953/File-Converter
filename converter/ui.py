@@ -38,16 +38,20 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -68,7 +72,12 @@ from .core import (
     markdown_preview,
     unique_output_path,
 )
-from .structure import suggest_markdown_structure
+from .structure import (
+    STYLE_SPECS,
+    apply_markdown_style,
+    classify_markdown_lines,
+    suggest_markdown_structure,
+)
 
 ACCEPTED_FILTER = "Supported documents (*.txt *.md *.markdown *.docx);;All files (*.*)"
 TARGET_LABELS = {
@@ -367,7 +376,10 @@ class MarkdownEditorWindow(QWidget):
         self.setMinimumSize(760, 560)
         self.resize(1060, 780)
         self._loading = False
+        self._syncing_panel = False
+        self._style_rows = []
         self._build_ui()
+        self._update_style_panel_enabled()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -441,7 +453,18 @@ class MarkdownEditorWindow(QWidget):
         self.editor.setFont(editor_font)
         self.editor.setTabStopDistance(self.editor.fontMetrics().horizontalAdvance(" ") * 4)
         self.editor.textChanged.connect(self._on_text_changed)
-        root.addWidget(self.editor, 1)
+        self.editor.cursorPositionChanged.connect(self._on_editor_cursor_moved)
+
+        self.editor_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.editor_splitter.setObjectName("editorSplitter")
+        self.editor_splitter.setChildrenCollapsible(False)
+        self.editor_splitter.addWidget(self.editor)
+        self.style_panel = self._build_style_panel()
+        self.editor_splitter.addWidget(self.style_panel)
+        self.editor_splitter.setStretchFactor(0, 1)
+        self.editor_splitter.setStretchFactor(1, 0)
+        self.editor_splitter.setSizes([760, 280])
+        root.addWidget(self.editor_splitter, 1)
 
         self.info_label = QLabel("")
         self.info_label.setObjectName("editorInfo")
@@ -460,6 +483,219 @@ class MarkdownEditorWindow(QWidget):
 
         self.set_actions_enabled(False, False)
 
+    # ------------------------------------------------------- style panel
+    def _build_style_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("stylePanel")
+        panel.setMinimumWidth(260)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        self.style_title = QLabel("Line-by-line styles")
+        self.style_title.setObjectName("stylePanelTitle")
+        layout.addWidget(self.style_title)
+
+        self.style_hint = QLabel(
+            "Select one or more lines, then apply a Markdown style to them."
+        )
+        self.style_hint.setObjectName("styleHint")
+        self.style_hint.setWordWrap(True)
+        layout.addWidget(self.style_hint)
+
+        self.style_info = QLabel("No lines to style.")
+        self.style_info.setObjectName("styleInfo")
+        self.style_info.setWordWrap(True)
+        layout.addWidget(self.style_info)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(5)
+        self.style_buttons: dict[str, QPushButton] = {}
+        for index, (key, label, tooltip) in enumerate(STYLE_SPECS):
+            button = QPushButton(label)
+            button.setObjectName("styleButton")
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(tooltip)
+            button.clicked.connect(
+                lambda _checked=False, style_key=key: self.apply_style(style_key)
+            )
+            grid.addWidget(button, index // 3, index % 3)
+            self.style_buttons[key] = button
+        for column in range(3):
+            grid.setColumnStretch(column, 1)
+        layout.addLayout(grid)
+
+        self.line_list = QListWidget()
+        self.line_list.setObjectName("lineList")
+        self.line_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.line_list.setUniformItemSizes(True)
+        self.line_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.line_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.line_list.setMinimumHeight(120)
+        self.line_list.itemSelectionChanged.connect(self._on_line_selection_changed)
+        layout.addWidget(self.line_list, 1)
+
+        self.style_footer = QLabel("Ctrl+Z in the editor undoes a style change.")
+        self.style_footer.setObjectName("styleHint")
+        self.style_footer.setWordWrap(True)
+        layout.addWidget(self.style_footer)
+        return panel
+
+    def _current_editor_line(self) -> int:
+        return self.editor.textCursor().blockNumber() + 1
+
+    def _select_panel_line(self, line_number: int, scroll: bool = True) -> None:
+        item = None
+        for row in range(self.line_list.count()):
+            candidate = self.line_list.item(row)
+            if candidate.data(Qt.ItemDataRole.UserRole) == line_number:
+                item = candidate
+                break
+        if item is None and self.line_list.count():
+            if line_number <= 1:
+                item = self.line_list.item(0)
+            else:
+                item = self.line_list.item(self.line_list.count() - 1)
+        self.line_list.clearSelection()
+        if item is not None:
+            self.line_list.setCurrentItem(
+                item, QItemSelectionModel.SelectionFlag.ClearAndSelect
+            )
+            if scroll:
+                self.line_list.scrollToItem(item)
+
+    def _label_for_line(self, number: int) -> str:
+        for row in self._style_rows:
+            if row.number == number:
+                return row.label
+        return "Text"
+
+    def _refresh_styles_panel(self, keep_line: int | None = None) -> None:
+        previous = self._syncing_panel
+        self._syncing_panel = True
+        try:
+            text = self.editor.toPlainText()
+            target = keep_line if keep_line is not None else self._current_editor_line()
+            self._style_rows = classify_markdown_lines(text)
+            self.line_list.clear()
+            for row in self._style_rows:
+                preview = row.text.strip()
+                if len(preview) > 40:
+                    preview = preview[:39].rstrip() + "…"
+                item = QListWidgetItem(
+                    f"{row.number:>3}  {row.label:<10}  {preview}"
+                )
+                item.setData(Qt.ItemDataRole.UserRole, row.number)
+                if row.text.strip():
+                    item.setToolTip(f"Line {row.number} · {row.label}\n{row.text}")
+                else:
+                    item.setToolTip(f"Line {row.number} · {row.label}")
+                self.line_list.addItem(item)
+            if self._style_rows:
+                self._select_panel_line(target)
+            self._update_style_info()
+            self._update_style_panel_enabled()
+        finally:
+            self._syncing_panel = previous
+
+    def _panel_selected_lines(self) -> list[int]:
+        numbers: set[int] = set()
+        for item in self.line_list.selectedItems():
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if data is not None:
+                numbers.add(int(data))
+        if numbers:
+            return sorted(numbers)
+        return [self._current_editor_line()]
+
+    def _update_style_info(self) -> None:
+        if not self._style_rows:
+            self.style_info.setText("No lines to style.")
+            return
+        selected = self._panel_selected_lines()
+        if len(selected) == 1:
+            self.style_info.setText(
+                f"Line {selected[0]} · {self._label_for_line(selected[0])}"
+            )
+        else:
+            self.style_info.setText(
+                f"{len(selected)} lines selected · first: "
+                f"{self._label_for_line(selected[0])}"
+            )
+
+    def _update_style_panel_enabled(self) -> None:
+        has_text = bool(self.editor.toPlainText().strip())
+        editable = has_text and not self.editor.isReadOnly()
+        for button in self.style_buttons.values():
+            button.setEnabled(editable)
+        self.line_list.setEnabled(has_text and self.line_list.count() > 0)
+
+    def _on_line_selection_changed(self) -> None:
+        if self._loading or self._syncing_panel:
+            return
+        selected = self._panel_selected_lines()
+        self._syncing_panel = True
+        try:
+            document = self.editor.document()
+            first_block = document.findBlockByNumber(selected[0] - 1)
+            last_block = document.findBlockByNumber(selected[-1] - 1)
+            if first_block.isValid():
+                if not last_block.isValid():
+                    last_block = first_block
+                cursor = QTextCursor(first_block)
+                end_position = last_block.position() + max(
+                    0, last_block.length() - 1
+                )
+                cursor.setPosition(end_position, QTextCursor.MoveMode.KeepAnchor)
+                self.editor.setTextCursor(cursor)
+                self.editor.ensureCursorVisible()
+        finally:
+            self._syncing_panel = False
+        self._update_style_info()
+
+    def _on_editor_cursor_moved(self) -> None:
+        if self._loading or self._syncing_panel:
+            return
+        self._syncing_panel = True
+        try:
+            self._select_panel_line(self._current_editor_line())
+        finally:
+            self._syncing_panel = False
+        self._update_style_info()
+
+    def apply_style(self, style: str) -> None:
+        """Apply a Markdown style to the lines selected in the panel/editor."""
+        if self.editor.isReadOnly():
+            return
+        current = self.editor.toPlainText()
+        selected = self._panel_selected_lines()
+        updated = apply_markdown_style(current, selected, style)
+        if updated == current:
+            self._refresh_styles_panel(
+                keep_line=selected[0] if selected else None
+            )
+            return
+        first_line = min(selected) if selected else 1
+        cursor = self.editor.textCursor()
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.insertText(updated)
+        cursor.endEditBlock()
+        document = self.editor.document()
+        block = document.findBlockByNumber(max(0, first_line - 1))
+        if not block.isValid():
+            block = document.lastBlock()
+        self.editor.setTextCursor(QTextCursor(block))
+        self._refresh_styles_panel(keep_line=first_line)
+        self.editor.ensureCursorVisible()
+
     # ----------------------------------------------------------- updates
     @staticmethod
     def _repolish(widget: QWidget) -> None:
@@ -472,6 +708,8 @@ class MarkdownEditorWindow(QWidget):
     def _on_text_changed(self) -> None:
         if self._loading:
             return
+        if not self._syncing_panel:
+            self._refresh_styles_panel()
         self.textEdited.emit(self.editor.toPlainText())
 
     def set_file_info(self, name: str, path: str = "", target_text: str = "") -> None:
@@ -496,6 +734,7 @@ class MarkdownEditorWindow(QWidget):
 
     def set_editor_read_only(self, read_only: bool) -> None:
         self.editor.setReadOnly(read_only)
+        self._update_style_panel_enabled()
 
     def load_text(self, text: str, read_only: bool = False, placeholder: str = "") -> None:
         """Replace the editor content without emitting textEdited (fresh load)."""
@@ -512,6 +751,7 @@ class MarkdownEditorWindow(QWidget):
                 self.editor.ensureCursorVisible()
         finally:
             self._loading = False
+        self._refresh_styles_panel()
 
     def replace_text_undoable(self, text: str) -> None:
         """Replace all editor text as one undoable edit (emits textEdited)."""

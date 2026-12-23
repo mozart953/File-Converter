@@ -1,6 +1,6 @@
 # File Converter
 
-A small offline Windows desktop app for converting documents between **plain text (TXT)**, **Markdown (MD)** and **Word (DOCX)**. Built with Python and PySide6, it converts batches of files, lets you review and edit each file's Markdown in a large separate editor window — with optional offline structure suggestions — never overwrites existing outputs, and ships as a single `FileConverter.exe`.
+A small offline Windows desktop app for converting documents between **plain text (TXT)**, **Markdown (MD)** and **Word (DOCX)**. Built with Python and PySide6, it converts batches of files, lets you review and edit each file's Markdown in a large separate editor window — with offline structure suggestions and a line-by-line Markdown style panel — never overwrites existing outputs, and ships as a single `FileConverter.exe`.
 
 ![formats](https://img.shields.io/badge/formats-TXT%20%C2%B7%20MD%20%C2%B7%20DOCX-4F46E5) ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-64748B)
 
@@ -9,7 +9,8 @@ A small offline Windows desktop app for converting documents between **plain tex
 - **Any-direction conversion** between `.txt`, `.md` / `.markdown` and `.docx`.
 - **Batch workflow** — drag and drop files anywhere on the window, drop them on the upload card, or pick many files at once with **Add Files…** (`Ctrl+O`).
 - **Separate Markdown editor window** — select a supported file and click **Edit Markdown…** (`Ctrl+E`) or double-click the row to open its Markdown in a large, resizable editor window, whatever the target format. Edit it there and **Convert** saves your edited content to MD, TXT or DOCX; unedited files convert normally. Closing the editor keeps your edits for Convert.
-- **Automatic structure suggestions (offline)** — when the editor opens for an unedited file, local heuristics detect titles, headings and lists, tidy Markdown spacing and apply the suggestion directly in the editor. **Ctrl+Z** undoes it, **Suggest Structure** re-runs it on the current text, and **Reset Edits** restores the generated preview. No AI, no network, no invented content.
+- **Automatic structure suggestions (offline)** — when the editor opens for an unedited file, local heuristics detect titles, headings and lists, tidy Markdown spacing and apply the suggestion directly in the editor. Detection works with or without blank lines between blocks and on text that is uniformly indented as a whole, so dense pasted text and space-indented files are structured too. **Ctrl+Z** undoes it, **Suggest Structure** re-runs it on the current text, and **Reset Edits** restores the generated preview. No AI, no network, no invented content.
+- **Line-by-line Markdown style panel** — the editor window includes a side panel listing every line of the suggested Markdown with its detected role (Title, Heading, Subheading, Bold, Italic, Bullet, Numbered, Quote, Code, Table, Rule, Text). Select one line or several and click **Title**, **Heading**, **Subheading**, **Bold**, **Italic**, **Code**, **Bullet**, **Numbered**, **Quote**, **Code Block** or **Plain** to restyle them. Changes are undoable with **Ctrl+Z** and count as edits for Convert.
 - **Choose an output folder (optional)** — by default converted files are saved next to their source. Use **Choose Folder…** to send every output (and any extracted DOCX image folder) to one folder instead; the choice is remembered between launches and restored on startup. **Use Source Folders** resets it.
 - **Live per-file status** — each row shows format, location and what will happen (`Ready`, `Edited — save as …`, `Already …`, `Skipped — duplicate name`, `Converting…`, `Done → file`, `Failed — reason`).
 - **Duplicate-name handling** — files with the same base name (case-insensitive) are reduced to one per name. Priority is **DOCX > MD > TXT**; ties keep the file added first. The skipped copies are listed with the file that was kept.
@@ -41,9 +42,10 @@ Details worth knowing:
 ## Markdown editor window
 
 - Open the editor with **Edit Markdown…** (or `Ctrl+E`) for the selected file, or by double-clicking an editable row. It opens in its own large, resizable window (1060×780 by default, 760×560 minimum) showing the file name, full path, the format it will be saved as, and an info line for suggestions and preview warnings.
-- The main window stays usable while the editor is open. The editor is reusable: it follows whichever row is selected in the file list. Rows that cannot be edited — skipped duplicates, missing or unsupported files, and sources that cannot be previewed — show a read-only explanation instead of text.
+- The editing area is a splitter: the Markdown text editor is on the left and the **Line-by-line styles** panel is on the right. Drag the divider to give either side more room.
+- The main window stays usable while the editor is open. The editor is reusable: it follows whichever row is selected in the file list. Rows that cannot be edited — skipped duplicates, missing or unsupported files, and sources that cannot be previewed — show a read-only explanation instead of text, and the style panel is emptied and disabled.
 - Closing the editor window (**Close**, `Esc` or the window's close button) keeps your edits for **Convert**. Reopening it keeps an existing edit without overwriting it; a file with no edit gets the opening suggestion run again.
-- While a conversion is running the editor is read-only and **Suggest Structure** / **Reset Edits** / **Edit Markdown…** are disabled until it finishes.
+- While a conversion is running the editor is read-only and **Suggest Structure** / **Reset Edits** / **Edit Markdown…** are disabled until it finishes. The style buttons are disabled too, while the line list remains visible for reference.
 - **Reset Edits** discards the current file's edits and restores the generated preview.
 - If the source file changes on disk, an unedited preview refreshes; an edited preview is left as you wrote it.
 
@@ -54,6 +56,8 @@ When the editor opens for a file with no existing edit, it runs a local heuristi
 What the pass can do:
 
 - **Detect titles and headings** — ALL-CAPS lines, underlined (setext) headings, numbered section headings such as `1. Introduction` and `2.1 Getting started`, and standalone Title-Case lines at block boundaries become ATX headings at sensible levels (`#`, `##`, …). Underlined setext headings become ATX.
+- **Work without blank-line spacing** — dense text with no blank lines between title, body, headings and lists is still recognised using sentence boundaries and the next line's role (for example a title-like line directly before a list, or a heading after a sentence that ends with punctuation). Ambiguous single words and lines that look like a list of names are left alone rather than guessed at.
+- **Work on indented text** — a shared leading margin (spaces or tabs) across the document is stripped before parsing, so uniformly space-indented files are detected the same way as unindented ones. Relative indentation between lines (for example nested bullets) is preserved.
 - **Normalise lists** — list-like lines (`*`, `•`, `·`, `◦`, `1)`, `(3)`, …) become `-` bullets or `1.` ordered items, with normalised indentation.
 - **Tidy spacing and markers** — blank lines around headings, lists, blockquotes, horizontal rules, tables and code fences; trailing `###` closing markers removed; `***` rules normalised to `---`; nested blockquotes normalised.
 - **Leave content alone** — code fences, tables, images, links and existing Markdown markup are preserved; wrapped prose lines are not turned into headings; callout labels (`TODO`, `NOTE`, `IMPORTANT`, …) and lone all-caps words are not treated as headings. Clean Markdown is left untouched, and a missing final newline on its own does not count as an edit.
@@ -62,10 +66,27 @@ After a suggestion is applied:
 
 - The result is a normal editable change — the row becomes `Edited — save as …` and the text is yours to adjust. **Ctrl+Z** undoes the suggestion as one edit and returns the file to unedited.
 - The info line reports what was done, e.g. `Structure suggested: detected 2 headings, formatted 2 list items. Ctrl+Z undoes it; Reset Edits restores the original.`
+- The **Line-by-line styles** panel is refreshed from the suggested text, showing each line's detected role so you can refine individual lines.
 - **Suggest Structure** re-runs the pass on the text currently in the editor (for example after you have typed more). If nothing further needs changing it says *“No further structural changes suggested — the Markdown already looks structured.”*
 - **Reset Edits** discards the suggestion (and any other edits) and restores the generated preview.
 
 Suggestions are best-effort heuristics, not a full Markdown formatter: ambiguous text is left as it is rather than guessed at, so review the result and edit freely.
+
+### Line-by-line style panel
+
+The **Line-by-line styles** panel on the right of the editor lists every line of the editor text with a 1-based line number, its current role and a short preview (hover for the full line). Roles are inferred locally from the line's Markdown: **Title** (`#`), **Heading** (`##`), **Subheading** (`###`+), **Bold** (`**…**`), **Italic** (`*…*`), **Code** (inline `` `…` `` or fenced code block), **Bullet**, **Numbered**, **Quote**, **Table**, **Rule**, **Text** and **Blank**.
+
+- Click one line, or Ctrl/Shift-click several lines, to select them. The editor selection follows the panel, and moving the cursor in the editor selects the matching row in the panel. The line above the list reports the current choice, e.g. `Line 3 · Heading` or `2 lines selected · first: Text`.
+- Click a style button to restyle the selected non-blank line(s):
+  - **Title** / **Heading** / **Subheading** — `#`, `##`, `###` headings.
+  - **Bold** / **Italic** / **Code** — whole-line emphasis or inline code.
+  - **Bullet** / **Numbered** — `-` list items or `1.`, `2.`, … ordered items. When several lines are numbered they are renumbered starting at 1.
+  - **Quote** — blockquote (`> …`).
+  - **Code Block** — wraps the selected range in a fenced ```` ``` ```` block; clicking it on lines inside an existing fenced block removes that block's fences (toggle).
+  - **Plain** — removes heading, list, quote and whole-line inline markers, leaving the text.
+- Existing block markers and whole-line inline wrappers on a selected line are replaced, so applying the same style twice is stable (except the Code Block toggle). Blank lines are ignored.
+- A style change is applied as one undoable edit: **Ctrl+Z** in the editor undoes it (or undo repeatedly to step back to the original preview). Changing the text refreshes the panel's roles and line list.
+- Style application counts as an edit for **Convert**, just like typing or a structure suggestion; **Reset Edits** restores the generated preview and refreshes the panel. The panel is disabled when the editor is empty, read-only or showing a blocked file.
 
 ## Output folder
 
@@ -96,7 +117,8 @@ If the surviving file is already in the selected target format, it is marked `Al
 - Damaged, encrypted/password-protected or fake `.docx` files fail for that file only with a readable error; the other files in the batch still convert.
 - Conversion preserves document content and common structure, not pixel-perfect Word layout. Page setup, headers/footers, footnotes/endnotes, comments, text boxes, shapes, charts, SmartArt, custom fonts and complex field codes are not carried across.
 - Folders cannot be dropped — drop the files inside instead.
-- Structure suggestions are offline heuristics tuned for common plain-text and exported-document layouts. Unusual layouts may be left unchanged; the suggestion is never required and can be undone with `Ctrl+Z` or **Reset Edits**.
+- Structure suggestions are offline heuristics tuned for common plain-text and exported-document layouts, including dense text without blank lines and uniformly indented text. Unusual layouts may be left unchanged; the suggestion is never required and can be undone with `Ctrl+Z` or **Reset Edits**.
+- Line roles in the style panel are per-line heuristics: multi-line constructs (such as a paragraph wrapped over several lines) are listed as individual `Text` lines, and editing a line to partial or nested markup is not split into separate roles. Reselect lines and apply another style if the preview is not what you intended.
 - Everything runs locally; no network access is used.
 
 ## Using the prebuilt app
@@ -108,7 +130,7 @@ Typical flow:
 1. Drag files onto the window (or click **Add Files…**). Unsupported items and already-listed paths are ignored and noted in **Activity**.
 2. Pick the target format (**Plain text · TXT**, **Markdown · MD** or **Word · DOCX**). Rows update immediately, including duplicate outcomes.
 3. Optionally click **Choose Folder…** to pick a destination folder for all outputs.
-4. Select a file and click **Edit Markdown…** (or double-click the row). The editor window opens and, for an unedited file, applies a local structure suggestion; review or continue editing, use **Suggest Structure** to re-run it on your text, or **Reset Edits** to go back to the generated preview. Closing the editor keeps your edits, which are applied when you convert.
+4. Select a file and click **Edit Markdown…** (or double-click the row). The editor window opens and, for an unedited file, applies a local structure suggestion; review or continue editing, use the **Line-by-line styles** panel to restyle individual lines, use **Suggest Structure** to re-run it on your text, or **Reset Edits** to go back to the generated preview. Closing the editor keeps your edits, which are applied when you convert.
 5. Press **Convert** (or `Ctrl+Enter`). Watch progress per row and in the status line.
 6. Outputs appear in each source file's folder or in the chosen output folder. **Open Output Folder** opens the folder of the most recently converted file; double-clicking a `Done → …` row opens that output.
 
@@ -122,15 +144,15 @@ File-Converter/
 │  ├─ text_conversion.py   # encoding detection, TXT→MD, MD→TXT
 │  ├─ docx_read.py         # DOCX→Markdown walker
 │  ├─ docx_write.py        # Markdown/TXT→DOCX writer
-│  ├─ structure.py         # offline Markdown structure suggestions (title/heading/list/spacing heuristics)
+│  ├─ structure.py         # offline structure suggestions + line classification and restyling for the style panel
 │  ├─ theme.py             # embedded QSS theme
-│  └─ ui.py                # PySide6 main window, drag & drop, table, separate MarkdownEditorWindow, output folder, worker thread
+│  └─ ui.py                # PySide6 main window, drag & drop, table, separate MarkdownEditorWindow with style panel, output folder, worker thread
 ├─ assets/                 # app icon (.ico / .png)
 ├─ scripts/make_icon.py    # regenerates the icon assets
 ├─ tests/
 │  ├─ test_core.py         # conversion + planning tests (no Qt)
-│  ├─ test_structure.py    # offline structure suggestion heuristic tests
-│  └─ test_ui.py           # offscreen PySide6 window + editor tests
+│  ├─ test_structure.py    # structure suggestion and line classification/restyle tests
+│  └─ test_ui.py           # offscreen PySide6 window + editor + style panel tests
 ├─ FileConverter.spec      # PyInstaller spec (one-file, windowed, icon, version info)
 ├─ version_info.txt        # Windows exe metadata
 ├─ build.ps1               # one-command rebuild
@@ -160,8 +182,8 @@ py -3 -m venv myenv
 ```
 
 - `tests/test_core.py` — 40 tests: planning/dedupe, auto-rename, output-folder routing and validation, every conversion direction, Markdown previews, edited-Markdown conversion (to MD/TXT/DOCX, including DOCX image handling and same-format copies), images, tables, lists, code, corrupt DOCX, round-trips.
-- `tests/test_structure.py` — 15 tests: heading detection (ALL-CAPS, setext, Title Case, numbered sections vs ordered lists), list-marker and indentation normalisation, callout exceptions, wrapped prose, spacing and marker tidying, code/table/image preservation, blockquotes and rules, no-op behaviour, idempotence, source-format informational behaviour.
-- `tests/test_ui.py` — 44 offscreen UI tests: adding/ignoring files, drop events, dedupe and target switching, remove/clear, conversions through the worker thread, no-overwrite auto-renaming, partial failure handling, shortcuts, output-folder selection/persistence/fallback, separate editor window behaviour (open/reuse/close, double-click, blocked states, read-only while running, source refresh), editing in the separate window, automatic suggestion on open with undo, **Suggest Structure**, **Reset Edits**, edits applied to each target, edits kept on close, discard confirmations and close behaviour.
+- `tests/test_structure.py` — 25 tests: heading detection (ALL-CAPS, setext, Title Case, numbered sections vs ordered lists), dense no-blank-line text, uniformly space/tab-indented documents with relative indentation preserved, list-marker and indentation normalisation, callout exceptions, wrapped prose, spacing and marker tidying, code/table/image preservation, blockquotes and rules, no-op behaviour, idempotence, source-format informational behaviour, line classification roles/labels, every Markdown style, marker stripping, numbered renumbering, code-block wrapping/toggling, style idempotence and unknown-style errors.
+- `tests/test_ui.py` — 47 offscreen UI tests: adding/ignoring files, drop events, dedupe and target switching, remove/clear, conversions through the worker thread, no-overwrite auto-renaming, partial failure handling, shortcuts, output-folder selection/persistence/fallback, separate editor window behaviour (open/reuse/close, double-click, blocked states, read-only while running, source refresh), editing in the separate window, automatic suggestion on open with undo (including dense text), **Suggest Structure**, **Reset Edits**, style panel rows/roles after suggestion, panel/editor selection syncing, applying styles, multi-line numbering, undo, disabled states and reset, edits applied to each target, edits kept on close, discard confirmations and close behaviour.
 
 The UI tests set `QT_QPA_PLATFORM=offscreen` automatically, so they also run without a visible desktop.
 
@@ -171,7 +193,7 @@ The UI tests set `QT_QPA_PLATFORM=offscreen` automatically, so they also run wit
 .\build.ps1
 ```
 
-This runs `myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec` and writes `dist\FileConverter.exe` (about 49 MB, 49.4 MB as built for v1.2.0). Equivalent manual command:
+This runs `myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec` and writes `dist\FileConverter.exe` (about 49 MB; 49.4 MB as built for v1.3.0). Equivalent manual command:
 
 ```powershell
 .\myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec

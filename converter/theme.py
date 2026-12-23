@@ -161,6 +161,78 @@ QLineEdit#outputPath:disabled {{
 QSplitter#filesSplitter::handle {{
     background: transparent;
 }}
+QSplitter#editorSplitter::handle {{
+    background: transparent;
+    width: 8px;
+}}
+QFrame#stylePanel {{
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+}}
+QLabel#stylePanelTitle {{
+    font-size: 10.5pt;
+    font-weight: 700;
+    color: #1E293B;
+}}
+QLabel#styleHint {{
+    color: {MUTED};
+    font-size: 8pt;
+}}
+QLabel#styleInfo {{
+    color: #4338CA;
+    font-size: 8.5pt;
+    font-weight: 600;
+    padding: 2px 0 0 0;
+}}
+QPushButton#styleButton {{
+    background-color: #FFFFFF;
+    color: #334155;
+    border: 1px solid #D9E0EC;
+    border-radius: 7px;
+    padding: 5px 4px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}}
+QPushButton#styleButton:hover {{
+    background-color: {ACCENT_SOFT};
+    border-color: #A5B4FC;
+    color: #3730A3;
+}}
+QPushButton#styleButton:pressed {{
+    background-color: #E0E7FF;
+}}
+QPushButton#styleButton:disabled {{
+    color: #B0BACB;
+    background-color: #F8FAFC;
+    border-color: #E7ECF4;
+}}
+QListWidget#lineList {{
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 8px;
+    padding: 3px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 8.5pt;
+    color: #334155;
+    outline: 0;
+}}
+QListWidget#lineList::item {{
+    padding: 3px 5px;
+    border-radius: 4px;
+}}
+QListWidget#lineList::item:hover {{
+    background-color: #F5F7FF;
+}}
+QListWidget#lineList::item:selected {{
+    background-color: {ACCENT_SOFT};
+    color: #1E293B;
+}}
+QListWidget#lineList:disabled {{
+    background-color: #F8FAFC;
+    color: #A9B4C6;
+    border-color: #E7ECF4;
+}}
 QFrame#dropZone {{
     background-color: #F9FAFF;
     border: 2px dashed #C7D2FE;
