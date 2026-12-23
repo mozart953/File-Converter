@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QSettings,
     Qt,
     QThread,
     QUrl,
@@ -39,11 +40,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -61,6 +65,8 @@ from .core import (
     build_plan,
     convert_file,
     format_for_path,
+    markdown_preview,
+    unique_output_path,
 )
 
 ACCEPTED_FILTER = "Supported documents (*.txt *.md *.markdown *.docx);;All files (*.*)"
@@ -295,10 +301,19 @@ class ConversionWorker(QThread):
     fileFinished = Signal(int, str, bool, str, str)
     progressChanged = Signal(int, int)
 
-    def __init__(self, paths: list[str], target: str, parent=None) -> None:
+    def __init__(
+        self,
+        paths: list[str],
+        target: str,
+        output_dir: str | None = None,
+        edits: dict[str, str] | None = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._paths = paths
         self._target = target
+        self._output_dir = output_dir
+        self._edits = edits or {}
 
     def run(self) -> None:  # noqa: D401 (Qt entry point)
         total = len(self._paths)
@@ -308,15 +323,24 @@ class ConversionWorker(QThread):
                 break
             self.fileStarted.emit(index, path)
             try:
-                result = convert_file(Path(path), self._target)
-                detail = ""
+                key = os.path.normcase(os.path.abspath(path))
+                edited = self._edits.get(key)
+                result = convert_file(
+                    Path(path),
+                    self._target,
+                    output_dir=self._output_dir,
+                    markdown_text=edited,
+                )
+                details: list[str] = []
+                if edited is not None:
+                    details.append("saved your edits")
                 if result.renamed:
                     expected = Path(path).with_suffix(FORMATS[self._target].extension).name
-                    detail = f"auto-renamed because {expected} already exists"
+                    where = " in the output folder" if self._output_dir else ""
+                    details.append(f"auto-renamed because {expected} already exists{where}")
                 if result.warnings:
-                    warning_text = "; ".join(result.warnings)
-                    detail = f"{detail}; {warning_text}" if detail else warning_text
-                self.fileFinished.emit(index, path, True, str(result.output), detail)
+                    details.append("; ".join(result.warnings))
+                self.fileFinished.emit(index, path, True, str(result.output), "; ".join(details))
             except ConversionError as exc:
                 self.fileFinished.emit(index, path, False, str(exc), "")
             except Exception as exc:  # safety net: never kill the UI thread
@@ -328,21 +352,25 @@ class ConversionWorker(QThread):
 class MainWindow(QMainWindow):
     conversionFinished = Signal(int, int)  # (succeeded, failed)
 
-    def __init__(self) -> None:
+    def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self.setWindowTitle("File Converter")
         icon_file = resource_path("assets/icon.ico")
         if icon_file.exists():
             self.setWindowIcon(QIcon(str(icon_file)))
-        self.setMinimumSize(920, 700)
-        self.resize(1040, 790)
+        self.setMinimumSize(1040, 720)
+        self.resize(1260, 860)
         self.setAcceptDrops(True)
 
+        self._settings = (
+            settings if settings is not None else QSettings("FileConverter", "FileConverter")
+        )
         self._paths: list[str] = []
         self._plan: Plan = build_plan([], TargetFormat.MD)
         self._target: TargetFormat = TargetFormat.MD
         self._overrides: dict[str, dict] = {}
         self._row_by_path: dict[str, int] = {}
+        self._item_by_key: dict[str, PlanItem] = {}
         self._worker: ConversionWorker | None = None
         self._close_when_done = False
         self._last_output_dir: Path | None = None
@@ -351,10 +379,21 @@ class MainWindow(QMainWindow):
         self._conversion_ok = 0
         self._conversion_fail = 0
 
+        # Editable Markdown previews: {} keyed by normcase(absolute path).
+        self._previews: dict[str, dict] = {}
+        self._edits: dict[str, str] = {}
+        self._editor_key: str | None = None
+        self._editor_loaded_key: str | None = None
+        self._loading_editor = False
+        self._output_dir: Path | None = None
+        self._startup_note = self._load_output_folder_setting()
+
         self._build_ui()
         self._setup_shortcuts()
         self._center_on_screen()
         self._refresh_view()
+        if self._startup_note:
+            self._append_log(self._startup_note)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -384,7 +423,9 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(2)
         title = QLabel("File Converter")
         title.setObjectName("appTitle")
-        subtitle = QLabel("TXT · Markdown · Word — converted locally, right next to your files.")
+        subtitle = QLabel(
+            "TXT · Markdown · Word — edit the Markdown, save next to the source or in your chosen folder."
+        )
         subtitle.setObjectName("appSubtitle")
         title_col.addStretch(1)
         title_col.addWidget(title)
@@ -436,11 +477,24 @@ class MainWindow(QMainWindow):
         files_header.addWidget(self.clear_btn)
         files_layout.addLayout(files_header)
 
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setObjectName("filesSplitter")
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(12)
+
         self.table = FileTable()
+        self.table.setMinimumWidth(430)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.itemDoubleClicked.connect(self._on_row_double_clicked)
         self.table.deletePressed.connect(self._remove_selected)
-        files_layout.addWidget(self.table, 1)
+        splitter.addWidget(self.table)
+
+        self.editor_panel = self._build_editor_panel()
+        splitter.addWidget(self.editor_panel)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([640, 460])
+        files_layout.addWidget(splitter, 1)
         outer.addWidget(files_card, 1)
 
         # Convert card ----------------------------------------------------
@@ -480,6 +534,32 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.convert_btn)
         convert_layout.addLayout(controls)
 
+        output_row = QHBoxLayout()
+        output_row.setSpacing(8)
+        save_label = QLabel("Save to")
+        save_label.setObjectName("fieldLabel")
+        self.output_path_edit = QLineEdit()
+        self.output_path_edit.setObjectName("outputPath")
+        self.output_path_edit.setReadOnly(True)
+        self.output_path_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.output_path_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.choose_folder_btn = QPushButton("Choose Folder…")
+        self.choose_folder_btn.setObjectName("secondaryButton")
+        self.choose_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.choose_folder_btn.setToolTip("Choose where converted files are saved")
+        self.choose_folder_btn.clicked.connect(self._choose_output_folder)
+        self.reset_folder_btn = QPushButton("Use Source Folders")
+        self.reset_folder_btn.setObjectName("ghostButton")
+        self.reset_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_folder_btn.setToolTip("Save each converted file next to its source file")
+        self.reset_folder_btn.clicked.connect(self._reset_output_folder)
+        output_row.addWidget(save_label)
+        output_row.addWidget(self.output_path_edit, 1)
+        output_row.addWidget(self.choose_folder_btn)
+        output_row.addWidget(self.reset_folder_btn)
+        convert_layout.addLayout(output_row)
+        self._update_output_controls()
+
         status_row = QHBoxLayout()
         status_row.setSpacing(14)
         self.status_label = QLabel("Add files to get started.")
@@ -496,8 +576,9 @@ class MainWindow(QMainWindow):
         convert_layout.addLayout(status_row)
 
         hint = QLabel(
-            "Outputs are saved next to each source file. Existing files are never overwritten — "
-            "new files automatically get a “(1)”, “(2)”… suffix."
+            "Select a file to preview and edit its Markdown before converting. Outputs are saved "
+            "next to each source file or in your chosen folder. Existing files are never "
+            "overwritten — new files automatically get a “(1)”, “(2)”… suffix."
         )
         hint.setObjectName("hintLabel")
         hint.setWordWrap(True)
@@ -542,6 +623,118 @@ class MainWindow(QMainWindow):
         self.log_view.setFont(log_font)
         activity.addWidget(self.log_view)
         outer.addLayout(activity)
+
+    def _build_editor_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("editorPanel")
+        panel.setMinimumWidth(340)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        self.editor_title = QLabel("Markdown Preview & Editor")
+        self.editor_title.setObjectName("editorTitle")
+        self.reset_edit_btn = QPushButton("Reset Edits")
+        self.reset_edit_btn.setObjectName("ghostButton")
+        self.reset_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_edit_btn.setToolTip(
+            "Discard edits for this file and restore the generated Markdown"
+        )
+        self.reset_edit_btn.setEnabled(False)
+        self.reset_edit_btn.clicked.connect(self._reset_current_edit)
+        header.addWidget(self.editor_title)
+        header.addStretch(1)
+        header.addWidget(self.reset_edit_btn)
+        layout.addLayout(header)
+
+        self.editor_file_label = QLabel("No file selected")
+        self.editor_file_label.setObjectName("editorFile")
+        self.editor_file_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        layout.addWidget(self.editor_file_label)
+
+        self.editor = QPlainTextEdit()
+        self.editor.setObjectName("markdownEditor")
+        self.editor.setReadOnly(True)
+        self.editor.setAcceptDrops(False)
+        self.editor.viewport().setAcceptDrops(False)
+        self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.editor.setPlaceholderText("Select a file to preview and edit its Markdown.")
+        families = set(QFontDatabase.families())
+        editor_font = None
+        for family in ("Cascadia Mono", "Cascadia Code", "Consolas", "Courier New"):
+            if family in families:
+                editor_font = QFont(family, 9)
+                break
+        if editor_font is None:
+            editor_font = QFont(self.font())
+            editor_font.setPointSize(9)
+        self.editor.setFont(editor_font)
+        self.editor.setTabStopDistance(self.editor.fontMetrics().horizontalAdvance(" ") * 4)
+        self.editor.textChanged.connect(self._on_editor_text_changed)
+        layout.addWidget(self.editor, 1)
+
+        self.editor_info_label = QLabel("Markdown preview appears here once a file is selected.")
+        self.editor_info_label.setObjectName("editorInfo")
+        self.editor_info_label.setWordWrap(True)
+        self.editor_info_label.setProperty("tone", "muted")
+        layout.addWidget(self.editor_info_label)
+        return panel
+
+    # --------------------------------------------------------- settings
+    def _load_output_folder_setting(self) -> str:
+        try:
+            raw = self._settings.value("output_folder", "")
+        except Exception:
+            raw = ""
+        if not isinstance(raw, str):
+            raw = str(raw) if raw else ""
+        raw = raw.strip()
+        if not raw:
+            return ""
+        candidate = Path(raw)
+        if candidate.is_dir():
+            self._output_dir = candidate
+            return ""
+        try:
+            self._settings.setValue("output_folder", "")
+            self._settings.sync()
+        except Exception:
+            pass
+        return (
+            "The saved output folder was not found, so files will be saved next to "
+            f"their source files: {candidate}"
+        )
+
+    def _save_output_folder_setting(self) -> None:
+        try:
+            self._settings.setValue(
+                "output_folder", str(self._output_dir) if self._output_dir is not None else ""
+            )
+            self._settings.sync()
+        except Exception:
+            pass
+
+    def _update_output_controls(self) -> None:
+        running = self._worker is not None
+        if self._output_dir is not None:
+            text = str(self._output_dir)
+            tip = (
+                "Converted files are saved in this folder:\n"
+                f"{self._output_dir}\nExisting files are never overwritten."
+            )
+        else:
+            text = "Next to each source file"
+            tip = "Converted files are saved in the same folder as their source file."
+        self.output_path_edit.setText(text)
+        self.output_path_edit.setCursorPosition(0)
+        self.output_path_edit.setToolTip(tip)
+        self.choose_folder_btn.setEnabled(not running)
+        self.reset_folder_btn.setEnabled((not running) and self._output_dir is not None)
+        self.output_path_edit.setEnabled(not running)
 
     def _setup_shortcuts(self) -> None:
         self._shortcuts: list[QShortcut] = []
@@ -671,6 +864,24 @@ class MainWindow(QMainWindow):
                 keys.append(item.data(Qt.ItemDataRole.UserRole))
         return keys
 
+    def _confirm_discard(self, action: str, count: int | None = None) -> bool:
+        edits = count if count is not None else len(self._edits)
+        if edits <= 0:
+            return True
+        noun = "file has" if edits == 1 else "files have"
+        text = (
+            f"{edits} {noun} edited Markdown that has not been saved yet.\n\n"
+            f"Discard those edits and {action}?"
+        )
+        answer = QMessageBox.question(
+            self,
+            "Discard unsaved edits?",
+            text,
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QMessageBox.StandardButton.Discard
+
     def _remove_selected(self) -> None:
         if self._worker is not None:
             return
@@ -678,10 +889,18 @@ class MainWindow(QMainWindow):
         if not keys:
             return
         remove = set(keys)
+        edited_selected = [key for key in keys if key in self._edits]
+        if edited_selected and not self._confirm_discard(
+            "remove the selected files", len(edited_selected)
+        ):
+            return
         before = len(self._paths)
         self._paths = [path for path in self._paths if os.path.normcase(path) not in remove]
         removed = before - len(self._paths)
         if removed:
+            for key in remove:
+                self._edits.pop(key, None)
+                self._previews.pop(key, None)
             self._overrides.clear()
             self._refresh_view()
             self._append_log(f"Removed {removed} file{'s' if removed != 1 else ''} from the list.")
@@ -689,10 +908,57 @@ class MainWindow(QMainWindow):
     def _clear_files(self) -> None:
         if self._worker is not None or not self._paths:
             return
+        if self._edits and not self._confirm_discard("clear the file list", len(self._edits)):
+            return
         self._paths.clear()
         self._overrides.clear()
+        self._edits.clear()
+        self._previews.clear()
+        self._editor_key = None
+        self._editor_loaded_key = None
         self._refresh_view()
         self._append_log("Cleared the file list.")
+
+    # ------------------------------------------------------ output folder
+    def _choose_output_folder(self) -> None:
+        if self._worker is not None:
+            return
+        if self._output_dir is not None and self._output_dir.is_dir():
+            start_dir = str(self._output_dir)
+        elif self._paths:
+            start_dir = str(Path(self._paths[0]).parent)
+        else:
+            start_dir = str(Path.home())
+        selected = QFileDialog.getExistingDirectory(
+            self, "Choose output folder", start_dir, QFileDialog.Option.ShowDirsOnly
+        )
+        if not selected:
+            return
+        self._set_output_folder(Path(selected))
+
+    def _set_output_folder(self, folder: str | Path | None) -> None:
+        if self._worker is not None:
+            return
+        new_dir = Path(folder).expanduser() if folder is not None else None
+        if new_dir is not None and not new_dir.is_dir():
+            self._append_log(f"Output folder is not available: {new_dir}")
+            return
+        if new_dir == self._output_dir:
+            self._update_output_controls()
+            return
+        self._output_dir = new_dir
+        self._save_output_folder_setting()
+        self._update_output_controls()
+        self._refresh_view()
+        if new_dir is None:
+            self._append_log("Output folder reset: files will be saved next to their source files.")
+        else:
+            self._append_log(f"Output folder set to: {new_dir}")
+
+    def _reset_output_folder(self) -> None:
+        if self._worker is not None or self._output_dir is None:
+            return
+        self._set_output_folder(None)
 
     # ------------------------------------------------------------ target
     def _set_target(self, target: TargetFormat) -> None:
@@ -703,20 +969,30 @@ class MainWindow(QMainWindow):
         self._refresh_view()
 
     # ------------------------------------------------------- status view
+    def _destination_for(self, source: Path) -> Path:
+        return self._output_dir if self._output_dir is not None else source.parent
+
     def _planned_status(self, item: PlanItem) -> tuple[str, str, str]:
         info = FORMATS[self._target.value]
         if item.status is ItemStatus.READY:
+            destination = self._destination_for(item.path)
+            where = (
+                f"in the output folder {destination}"
+                if self._output_dir is not None
+                else "next to the source file"
+            )
             return (
                 f"Ready — convert to {info.short}",
                 theme.READY,
-                f"Will be saved as {item.path.stem}{info.extension} next to the source file. "
+                f"Will be saved as {item.path.stem}{info.extension} {where}. "
                 "If that name is taken, a (1), (2)… suffix is added.",
             )
         if item.status is ItemStatus.UP_TO_DATE:
             return (
                 f"Already {info.label} — kept as is",
                 theme.UP_TO_DATE,
-                f"{item.path.name} is already in the selected format, so no conversion is needed.",
+                f"{item.path.name} is already in the selected format, so no conversion is needed. "
+                "Edit its Markdown preview to save a changed copy.",
             )
         if item.status is ItemStatus.DUPLICATE:
             kept = item.kept_path.name if item.kept_path else "?"
@@ -734,6 +1010,43 @@ class MainWindow(QMainWindow):
             )
         return ("Skipped — file not found", theme.ERROR, str(item.path))
 
+    def _status_for_item(self, item: PlanItem) -> tuple[str, str, str]:
+        key = os.path.normcase(str(item.path))
+        info = FORMATS[self._target.value]
+        if key in self._edits and item.status in (ItemStatus.READY, ItemStatus.UP_TO_DATE):
+            destination = self._destination_for(item.path)
+            try:
+                output_path, _renamed = unique_output_path(
+                    item.path, self._target, output_dir=self._output_dir
+                )
+                output_name = output_path.name
+            except Exception:
+                output_name = f"{item.path.stem}{info.extension}"
+            tip = (
+                f"Your edited Markdown will be saved as {output_name} in {destination}. "
+                "The original file is never modified or overwritten."
+            )
+            return f"Edited — save as {info.short}", theme.WARNING, tip
+        return self._planned_status(item)
+
+    def _ready_like_items(self) -> list[PlanItem]:
+        ready: list[PlanItem] = []
+        for item in self._plan.items:
+            key = os.path.normcase(str(item.path))
+            if item.status is ItemStatus.READY or (
+                item.status is ItemStatus.UP_TO_DATE and key in self._edits
+            ):
+                ready.append(item)
+        return ready
+
+    def _edited_items(self) -> list[PlanItem]:
+        return [
+            item
+            for item in self._plan.items
+            if os.path.normcase(str(item.path)) in self._edits
+            and item.status in (ItemStatus.READY, ItemStatus.UP_TO_DATE)
+        ]
+
     def _apply_row_status(self, row: int, text: str, color: str, tooltip: str = "") -> None:
         item = self.table.item(row, 3)
         if item is None:
@@ -748,11 +1061,21 @@ class MainWindow(QMainWindow):
             return "No files added"
         parts = [f"{len(items)} file{'s' if len(items) != 1 else ''}"]
         ready = self._plan.count(ItemStatus.READY)
+        edited_count = len(self._edited_items())
+        edited_ready = sum(
+            1
+            for item in items
+            if item.status is ItemStatus.READY and os.path.normcase(str(item.path)) in self._edits
+        )
+        edited_up_to_date = edited_count - edited_ready
+        plain_ready = ready - edited_ready
         duplicates = self._plan.count(ItemStatus.DUPLICATE)
-        up_to_date = self._plan.count(ItemStatus.UP_TO_DATE)
+        up_to_date = self._plan.count(ItemStatus.UP_TO_DATE) - edited_up_to_date
         bad = self._plan.count(ItemStatus.UNSUPPORTED) + self._plan.count(ItemStatus.MISSING)
-        if ready:
-            parts.append(f"{ready} ready")
+        if plain_ready:
+            parts.append(f"{plain_ready} ready")
+        if edited_count:
+            parts.append(f"{edited_count} edited")
         if duplicates:
             parts.append(f"{duplicates} duplicate{'s' if duplicates != 1 else ''} skipped")
         if up_to_date:
@@ -764,6 +1087,9 @@ class MainWindow(QMainWindow):
     def _refresh_view(self) -> None:
         plan = build_plan(self._paths, self._target)
         self._plan = plan
+        self._item_by_key = {
+            os.path.normcase(str(item.path)): item for item in plan.items
+        }
         selected_keys = set(self._selected_keys())
 
         name_font = QFont(self.font())
@@ -818,7 +1144,7 @@ class MainWindow(QMainWindow):
             if override is not None:
                 self._apply_row_status(row, override["text"], override["color"], override.get("tooltip", ""))
             else:
-                text, color, tooltip = self._planned_status(item)
+                text, color, tooltip = self._status_for_item(item)
                 self._apply_row_status(row, text, color, tooltip)
 
         self.table.setUpdatesEnabled(True)
@@ -832,14 +1158,20 @@ class MainWindow(QMainWindow):
                     selection.select(self.table.model().index(row, 0), flags)
 
         self._update_controls(update_status=self._worker is None)
+        self._sync_editor()
 
     def _update_controls(self, update_status: bool = True) -> None:
         running = self._worker is not None
-        ready_count = self._plan.count(ItemStatus.READY)
+        ready_items = self._ready_like_items()
+        ready_count = len(ready_items)
+        edited_count = sum(
+            1 for item in ready_items if os.path.normcase(str(item.path)) in self._edits
+        )
         has_paths = bool(self._paths)
         selection = self.table.selectionModel()
         selected = bool(selection is not None and selection.selectedRows())
 
+        self._update_output_controls()
         self.convert_btn.setEnabled((not running) and ready_count > 0)
         if not running:
             if ready_count > 0:
@@ -880,10 +1212,13 @@ class MainWindow(QMainWindow):
                 )
             self._reset_progress()
         else:
-            self.status_label.setText(
+            status = (
                 f"Ready to convert {ready_count} file{'s' if ready_count != 1 else ''} "
                 f"to {FORMATS[self._target.value].label}."
             )
+            if edited_count:
+                status = status[:-1] + f" ({edited_count} edited)."
+            self.status_label.setText(status)
             self._reset_progress()
 
     def _reset_progress(self) -> None:
@@ -892,6 +1227,208 @@ class MainWindow(QMainWindow):
 
     def _on_selection_changed(self) -> None:
         self._update_controls(update_status=False)
+        self._sync_editor()
+
+    # ------------------------------------------------------------- editor
+    @staticmethod
+    def _repolish(widget: QWidget) -> None:
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+        widget.update()
+
+    def _set_info_tone(self, tone: str) -> None:
+        self.editor_info_label.setProperty("tone", tone)
+        self._repolish(self.editor_info_label)
+
+    def _set_editor_text(self, text: str) -> None:
+        self._loading_editor = True
+        try:
+            self.editor.setPlainText(text)
+            self.editor.document().setModified(False)
+        finally:
+            self._loading_editor = False
+
+    def _ensure_preview(self, item: PlanItem) -> tuple[dict, bool]:
+        key = os.path.normcase(str(item.path))
+        try:
+            stat = item.path.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            signature = None
+        existing = self._previews.get(key)
+        if existing is not None and (
+            key in self._edits or existing.get("signature") == signature
+        ):
+            return existing, False
+        try:
+            markdown, warnings = markdown_preview(item.path)
+            entry = {
+                "original": markdown,
+                "warnings": list(warnings),
+                "error": None,
+                "signature": signature,
+            }
+        except ConversionError as exc:
+            entry = {
+                "original": "",
+                "warnings": [],
+                "error": str(exc),
+                "signature": signature,
+            }
+        self._previews[key] = entry
+        return entry, True
+
+    def _update_editor_meta(self, key: str) -> None:
+        item = self._item_by_key.get(key)
+        entry = self._previews.get(key)
+        if item is None or entry is None or entry.get("error"):
+            return
+        info = FORMATS[self._target.value]
+        edited = key in self._edits
+        parts: list[str] = []
+        if self._worker is not None:
+            parts.append("Conversion in progress — editing is paused.")
+        elif edited:
+            parts.append(f"Edited — Convert will save your changes as {info.label}.")
+        else:
+            parts.append(f"Editable Markdown — edit freely, then Convert saves it as {info.label}.")
+        warnings = entry.get("warnings") or []
+        if warnings:
+            preview = "; ".join(warnings)
+            if len(preview) > 120:
+                preview = preview[:117].rstrip() + "…"
+            count = len(warnings)
+            parts.append(f"{count} warning{'s' if count != 1 else ''}: {preview}")
+        self.editor_info_label.setText("  ".join(parts))
+        self.editor_info_label.setToolTip("\n".join(warnings))
+        self._set_info_tone("warning" if edited else "muted")
+        self.reset_edit_btn.setEnabled(edited and self._worker is None)
+
+    def _sync_editor(self) -> None:
+        keys = self._selected_keys()
+        if len(keys) != 1:
+            self._editor_key = None
+            self._editor_loaded_key = None
+            self._set_editor_text("")
+            self.editor.setReadOnly(True)
+            if len(keys) > 1:
+                self.editor_file_label.setText(f"{len(keys)} files selected")
+                self.editor.setPlaceholderText("Select a single file to edit its Markdown.")
+                self.editor_info_label.setText(
+                    "Select a single file to preview and edit its Markdown."
+                )
+            elif self._paths:
+                self.editor_file_label.setText("No file selected")
+                self.editor.setPlaceholderText("Select a file to preview and edit its Markdown.")
+                self.editor_info_label.setText("Select a file to preview and edit its Markdown.")
+            else:
+                self.editor_file_label.setText("No file selected")
+                self.editor.setPlaceholderText("Select a file to preview and edit its Markdown.")
+                self.editor_info_label.setText(
+                    "Markdown preview appears here once a file is added and selected."
+                )
+            self.editor_file_label.setToolTip("")
+            self.editor_info_label.setToolTip("")
+            self._set_info_tone("muted")
+            self.reset_edit_btn.setEnabled(False)
+            return
+
+        key = keys[0]
+        item = self._item_by_key.get(key)
+        if item is None:
+            return
+        self._editor_key = key
+        self.editor_file_label.setText(item.path.name)
+        self.editor_file_label.setToolTip(str(item.path))
+
+        if item.status in (ItemStatus.DUPLICATE, ItemStatus.UNSUPPORTED, ItemStatus.MISSING):
+            self._editor_loaded_key = None
+            self._set_editor_text("")
+            self.editor.setReadOnly(True)
+            if item.status is ItemStatus.DUPLICATE:
+                kept = item.kept_path.name if item.kept_path else "another file"
+                message = (
+                    f"Skipped — duplicate name (kept {kept}). Select the kept file to edit its Markdown."
+                )
+                placeholder = "This duplicate is skipped and has no editable preview."
+            elif item.status is ItemStatus.MISSING:
+                message = "This file is no longer available."
+                placeholder = "File not found — no preview available."
+            else:
+                message = "Unsupported file type — no Markdown preview is available."
+                placeholder = "No preview available for this file type."
+            self.editor.setPlaceholderText(placeholder)
+            self.editor_info_label.setText(message)
+            self.editor_info_label.setToolTip(message)
+            self._set_info_tone("muted")
+            self.reset_edit_btn.setEnabled(False)
+            return
+
+        entry, regenerated = self._ensure_preview(item)
+        if entry.get("error"):
+            self._editor_loaded_key = None
+            self._set_editor_text("")
+            self.editor.setReadOnly(True)
+            self.editor.setPlaceholderText(
+                "Preview unavailable — this file could not be read as a document."
+            )
+            message = f"Cannot preview: {entry['error']}"
+            self.editor_info_label.setText(message)
+            self.editor_info_label.setToolTip(message)
+            self._set_info_tone("error")
+            self.reset_edit_btn.setEnabled(False)
+            return
+
+        if regenerated or self._editor_loaded_key != key:
+            self._set_editor_text(self._edits.get(key, entry["original"]))
+            self._editor_loaded_key = key
+        self.editor.setReadOnly(self._worker is not None)
+        self.editor.setPlaceholderText("")
+        self._update_editor_meta(key)
+
+    def _after_edit_state_changed(self, key: str) -> None:
+        item = self._item_by_key.get(key)
+        if item is None:
+            return
+        self._overrides.pop(key, None)
+        row = self._row_by_path.get(key)
+        if row is not None:
+            text, color, tooltip = self._status_for_item(item)
+            self._apply_row_status(row, text, color, tooltip)
+        self._update_editor_meta(key)
+        self._update_controls(update_status=True)
+
+    def _on_editor_text_changed(self) -> None:
+        if self._loading_editor or self._worker is not None:
+            return
+        key = self._editor_key
+        if key is None:
+            return
+        item = self._item_by_key.get(key)
+        entry = self._previews.get(key)
+        if item is None or entry is None or entry.get("error"):
+            return
+        if item.status not in (ItemStatus.READY, ItemStatus.UP_TO_DATE):
+            return
+        text = self.editor.toPlainText()
+        if text == entry["original"]:
+            self._edits.pop(key, None)
+        else:
+            self._edits[key] = text
+        self._after_edit_state_changed(key)
+
+    def _reset_current_edit(self) -> None:
+        key = self._editor_key
+        if self._worker is not None or key is None or key not in self._edits:
+            return
+        entry = self._previews.get(key)
+        if entry is None or entry.get("error"):
+            return
+        self._edits.pop(key, None)
+        self._set_editor_text(entry["original"])
+        self._after_edit_state_changed(key)
 
     # ------------------------------------------------------------ log
     def _append_log(self, message: str) -> None:
@@ -906,15 +1443,31 @@ class MainWindow(QMainWindow):
             return
         plan = build_plan(self._paths, self._target)
         self._plan = plan
-        ready = plan.ready
+        self._item_by_key = {
+            os.path.normcase(str(item.path)): item for item in plan.items
+        }
+        ready = self._ready_like_items()
         if not ready:
             self._append_log("Nothing to convert for the selected format.")
             self._update_controls(update_status=True)
+            self._sync_editor()
             return
 
         target_value = self._target.value
         ready_paths = [str(item.path) for item in ready]
-        worker = ConversionWorker(ready_paths, target_value, self)
+        edits_snapshot = {
+            os.path.normcase(str(item.path)): self._edits[os.path.normcase(str(item.path))]
+            for item in ready
+            if os.path.normcase(str(item.path)) in self._edits
+        }
+        output_dir = str(self._output_dir) if self._output_dir is not None else None
+        worker = ConversionWorker(
+            ready_paths,
+            target_value,
+            output_dir=output_dir,
+            edits=edits_snapshot,
+            parent=self,
+        )
         worker.fileStarted.connect(self._on_file_started)
         worker.fileFinished.connect(self._on_file_finished)
         worker.progressChanged.connect(self._on_progress)
@@ -969,6 +1522,10 @@ class MainWindow(QMainWindow):
             output = Path(info)
             self._conversion_ok += 1
             self._last_output_dir = output.parent
+            saved_edit = self._edits.pop(key, None)
+            entry = self._previews.get(key)
+            if saved_edit is not None and entry is not None and not entry.get("error"):
+                entry["original"] = saved_edit
             tooltip = f"Saved to:\n{output}"
             if detail:
                 tooltip += f"\n({detail})"
@@ -1015,6 +1572,9 @@ class MainWindow(QMainWindow):
 
         if self._close_when_done:
             self._close_when_done = False
+            # The user already confirmed discarding unsaved edits when closing
+            # during a conversion; do not ask a second time.
+            self._edits.clear()
             self.close()
             return
 
@@ -1034,6 +1594,7 @@ class MainWindow(QMainWindow):
         summary += ", stopped early." if interrupted else "."
         self._append_log(summary)
         self._update_controls(update_status=False)
+        self._sync_editor()
         self.conversionFinished.emit(ok, failed)
 
     # ----------------------------------------------------------- actions
@@ -1057,10 +1618,18 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- close
     def closeEvent(self, event) -> None:
         if self._worker is not None and self._worker.isRunning():
+            if self._edits and not self._confirm_discard(
+                "stop after the current file and close", len(self._edits)
+            ):
+                event.ignore()
+                return
             self._close_when_done = True
             self._worker.requestInterruption()
             self._append_log("Finishing the current file before closing…")
             self.status_label.setText("Finishing the current file before closing…")
+            event.ignore()
+            return
+        if self._edits and not self._confirm_discard("close the app", len(self._edits)):
             event.ignore()
             return
         super().closeEvent(event)

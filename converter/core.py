@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable
+from urllib.parse import quote
 
 from .docx_read import docx_to_markdown
 from .docx_write import md_to_docx, txt_to_docx
@@ -159,12 +161,16 @@ def build_plan(paths: Iterable[str | Path], target: TargetFormat | str) -> Plan:
     return Plan(target=target_fmt, items=[item for item, _ in entries])
 
 
-def unique_output_path(source: str | Path, target: TargetFormat | str) -> tuple[Path, bool]:
-    """Return (output_path, renamed) next to the source, never overwriting."""
+def unique_output_path(
+    source: str | Path,
+    target: TargetFormat | str,
+    output_dir: str | Path | None = None,
+) -> tuple[Path, bool]:
+    """Return (output_path, renamed) in output_dir or beside the source, never overwriting."""
     source = Path(source)
     target_fmt = coerce_target(target)
     extension = FORMATS[target_fmt.value].extension
-    parent = source.parent
+    parent = Path(output_dir) if output_dir is not None else source.parent
     stem = source.stem
 
     candidate = parent / f"{stem}{extension}"
@@ -217,10 +223,129 @@ class ConversionResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def convert_file(source: str | Path, target: TargetFormat | str) -> ConversionResult:
-    """Convert one file, writing the result next to the source.
+def _validate_output_dir(output_dir: str | Path | None) -> Path | None:
+    if output_dir is None:
+        return None
+    destination = Path(output_dir)
+    if not destination.is_dir():
+        raise ConversionError(f"Output folder is not available: {destination}")
+    return destination
+
+
+def markdown_preview(source: str | Path) -> tuple[str, list[str]]:
+    """Return (editable Markdown, warnings) for a supported source file.
+
+    TXT is shown verbatim as Markdown, MD as its own content, and DOCX as the
+    Markdown rendering of the document. Embedded DOCX images are referenced as
+    ``imageN.ext``; no files are written while previewing.
+    """
+    source_path = Path(source)
+    source_fmt = format_for_path(source_path)
+    if source_fmt is None:
+        suffix = source_path.suffix or "no extension"
+        raise ConversionError(f"Unsupported file type ({suffix}).")
+    if not source_path.is_file():
+        raise ConversionError("File not found.")
+    try:
+        if source_fmt == "txt":
+            return txt_to_md(read_text_file(source_path)), []
+        if source_fmt == "md":
+            return read_text_file(source_path), []
+        return docx_to_markdown(source_path, assets_dir=None)
+    except ConversionError:
+        raise
+    except PermissionError as exc:
+        raise ConversionError(f"Permission denied while reading '{source_path.name}'.") from exc
+    except OSError as exc:
+        raise ConversionError(f"Could not access the file: {exc}") from exc
+    except Exception as exc:
+        if source_fmt == "docx":
+            raise ConversionError(
+                "Could not read the Word document. It may be damaged, "
+                f"password-protected, or not a real .docx file ({type(exc).__name__}: {exc})."
+            ) from exc
+        raise ConversionError(f"Could not read the file: {exc}") from exc
+
+
+def _write_edited_markdown(
+    source_path: Path, source_fmt: str, markdown_text: str, output_path: Path
+) -> list[str]:
+    """Save edited Markdown as .md, extracting DOCX images beside the output."""
+    if source_fmt != "docx":
+        _write_text_atomic(output_path, markdown_text)
+        return []
+
+    if not re.search(r"\]\(image\d+\b", markdown_text):
+        # The user removed every embedded-image link: nothing to extract.
+        _write_text_atomic(output_path, markdown_text)
+        return []
+
+    assets_dir = output_path.parent / f"{output_path.stem}_files"
+    try:
+        extracted_md, warnings = docx_to_markdown(source_path, assets_dir=assets_dir)
+    except Exception as exc:
+        warnings = [f"Embedded images could not be extracted ({exc}); the Markdown text was saved."]
+        _write_text_atomic(output_path, markdown_text)
+        return warnings
+
+    prefix = quote(f"{assets_dir.name}/", safe="/")
+    targets = [
+        target.strip()
+        for target in re.findall(r"\]\(([^)]+)\)", extracted_md)
+        if target.strip().startswith(prefix)
+    ]
+    text = markdown_text
+    for index, target in enumerate(targets, start=1):
+        suffix = Path(target).suffix
+        text = text.replace(f"](image{index}{suffix})", f"]({target})")
+    _write_text_atomic(output_path, text)
+    return warnings
+
+
+def _convert_edited_markdown(
+    source_path: Path,
+    source_fmt: str,
+    target_fmt: TargetFormat,
+    markdown_text: str,
+    output_path: Path,
+) -> list[str]:
+    """Run the final conversion step using user-edited intermediate Markdown."""
+    if target_fmt is TargetFormat.MD:
+        return _write_edited_markdown(source_path, source_fmt, markdown_text, output_path)
+    if target_fmt is TargetFormat.TXT:
+        _write_text_atomic(output_path, md_to_text(markdown_text))
+        return []
+
+    # Target DOCX: relative image links resolve against the source file's folder.
+    # For a DOCX source, embedded images exist only as preview references, so
+    # extract them to a temporary folder for this save.
+    if source_fmt == "docx":
+        with tempfile.TemporaryDirectory(prefix="fc_images_") as temp_dir:
+            temp_path = Path(temp_dir)
+            try:
+                docx_to_markdown(source_path, assets_dir=temp_path)
+            except Exception:
+                pass
+            return _save_docx_atomic(
+                output_path,
+                lambda tmp: md_to_docx(markdown_text, temp_path / "preview.md", tmp),
+            )
+    return _save_docx_atomic(
+        output_path, lambda tmp: md_to_docx(markdown_text, source_path, tmp)
+    )
+
+
+def convert_file(
+    source: str | Path,
+    target: TargetFormat | str,
+    output_dir: str | Path | None = None,
+    markdown_text: str | None = None,
+) -> ConversionResult:
+    """Convert one file, writing the result next to the source or in output_dir.
 
     Existing files are never overwritten: the output becomes ``name (1).ext`` etc.
+    When ``markdown_text`` is given it is used as the (possibly edited)
+    intermediate Markdown instead of converting the source's original content.
     Raises ConversionError with a readable message on failure.
     """
     source_path = Path(source)
@@ -233,14 +358,19 @@ def convert_file(source: str | Path, target: TargetFormat | str) -> ConversionRe
         raise ConversionError(f"Unsupported file type ({suffix}).")
     if not source_path.is_file():
         raise ConversionError("File not found.")
-    if source_fmt == target_fmt.value:
+    if markdown_text is None and source_fmt == target_fmt.value:
         raise ConversionError(f"Already a {target_info.label} file.")
 
-    output_path, renamed = unique_output_path(source_path, target_fmt)
+    destination = _validate_output_dir(output_dir)
+    output_path, renamed = unique_output_path(source_path, target_fmt, destination)
     warnings: list[str] = []
 
     try:
-        if target_fmt is TargetFormat.MD:
+        if markdown_text is not None:
+            warnings = _convert_edited_markdown(
+                source_path, source_fmt, target_fmt, markdown_text, output_path
+            )
+        elif target_fmt is TargetFormat.MD:
             if source_fmt == "txt":
                 _write_text_atomic(output_path, txt_to_md(read_text_file(source_path)))
             else:  # docx

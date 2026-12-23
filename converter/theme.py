@@ -79,6 +79,72 @@ QFrame#card {{
     border: 1px solid {BORDER};
     border-radius: 14px;
 }}
+QFrame#editorPanel {{
+    background-color: #F8FAFC;
+    border: 1px solid #E8ECF3;
+    border-radius: 12px;
+}}
+QLabel#editorTitle {{
+    font-size: 10.5pt;
+    font-weight: 700;
+    color: #172033;
+}}
+QLabel#editorFile {{
+    font-size: 9pt;
+    font-weight: 600;
+    color: {MUTED};
+    padding-left: 2px;
+}}
+QLabel#editorInfo {{
+    color: {MUTED};
+    font-size: 8.5pt;
+    padding: 2px 2px 0 2px;
+}}
+QLabel#editorInfo[tone="warning"] {{
+    color: {WARNING};
+    font-weight: 600;
+}}
+QLabel#editorInfo[tone="error"] {{
+    color: {ERROR};
+    font-weight: 600;
+}}
+QPlainTextEdit#markdownEditor {{
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 9px;
+    padding: 8px 10px;
+    color: #1E293B;
+    selection-background-color: #DBEAFE;
+    selection-color: {TEXT};
+}}
+QPlainTextEdit#markdownEditor:focus {{
+    border-color: #A5B4FC;
+}}
+QPlainTextEdit#markdownEditor:disabled {{
+    background-color: #F1F5F9;
+    color: #94A3B8;
+}}
+QLineEdit#outputPath {{
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 9px;
+    padding: 7px 12px;
+    color: #334155;
+    font-size: 9.5pt;
+    selection-background-color: #DBEAFE;
+    selection-color: {TEXT};
+}}
+QLineEdit#outputPath:focus {{
+    border-color: #A5B4FC;
+}}
+QLineEdit#outputPath:disabled {{
+    background-color: #F8FAFC;
+    color: #94A3B8;
+    border-color: #E7ECF4;
+}}
+QSplitter#filesSplitter::handle {{
+    background: transparent;
+}}
 QFrame#dropZone {{
     background-color: #F9FAFF;
     border: 2px dashed #C7D2FE;

@@ -6,6 +6,7 @@ import base64
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import quote
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -17,6 +18,7 @@ from converter.core import (
     build_plan,
     convert_file,
     format_for_path,
+    markdown_preview,
     unique_output_path,
 )
 from converter.text_conversion import md_to_text, read_text_file
@@ -412,6 +414,265 @@ class DocxConversionTests(TempDirTestCase):
         self.assertTrue(docx_result.output.is_file())
         back = convert_file(docx_result.output, TargetFormat.MD)
         self.assertEqual(back.output.read_text(encoding="utf-8"), "")
+
+
+class OutputFolderTests(TempDirTestCase):
+    def test_unique_output_path_uses_output_dir(self) -> None:
+        source = self.write("src/notes.txt", "hello")
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        out, renamed = unique_output_path(source, "md", output_dir=out_dir)
+        self.assertEqual(out, out_dir / "notes.md")
+        self.assertFalse(renamed)
+        out.write_text("existing", encoding="utf-8")
+        out2, renamed2 = unique_output_path(source, "md", output_dir=out_dir)
+        self.assertEqual(out2, out_dir / "notes (1).md")
+        self.assertTrue(renamed2)
+        self.assertFalse((source.parent / "notes.md").exists())
+
+    def test_convert_txt_to_md_in_output_folder_and_auto_rename(self) -> None:
+        source = self.write("src/notes.txt", "Hello")
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        (out_dir / "notes.md").write_text("KEEP", encoding="utf-8")
+
+        result = convert_file(source, "md", output_dir=out_dir)
+        self.assertEqual(result.output, out_dir / "notes (1).md")
+        self.assertTrue(result.renamed)
+        self.assertEqual((out_dir / "notes.md").read_text(encoding="utf-8"), "KEEP")
+        self.assertEqual(result.output.read_text(encoding="utf-8"), "Hello\n")
+        self.assertFalse((source.parent / "notes.md").exists())
+
+        again = convert_file(source, "md", output_dir=out_dir)
+        self.assertEqual(again.output, out_dir / "notes (2).md")
+        self.assertTrue(again.renamed)
+
+    def test_docx_images_extracted_into_output_folder(self) -> None:
+        png = self.root / "pic.png"
+        png.write_bytes(TINY_PNG)
+        source_dir = self.root / "src"
+        source_dir.mkdir()
+        doc = Document()
+        p = doc.add_paragraph("Before image")
+        p.add_run().add_picture(str(png))
+        source = source_dir / "with-image.docx"
+        doc.save(str(source))
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+
+        result = convert_file(source, "md", output_dir=out_dir)
+        self.assertEqual(result.output, out_dir / "with-image.md")
+        self.assertTrue((out_dir / "with-image_files" / "image1.png").is_file())
+        self.assertIn("with-image_files/image1.png", result.output.read_text(encoding="utf-8"))
+        self.assertFalse((source_dir / "with-image_files").exists())
+        self.assertFalse((source_dir / "with-image.md").exists())
+
+    def test_txt_to_docx_in_output_folder(self) -> None:
+        source = self.write("src/note.txt", "First\n\nSecond")
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        result = convert_file(source, "docx", output_dir=out_dir)
+        self.assertEqual(result.output, out_dir / "note.docx")
+        self.assertIn("Second", "\n".join(p.text for p in Document(str(result.output)).paragraphs))
+        self.assertFalse((source.parent / "note.docx").exists())
+
+    def test_missing_or_invalid_output_folder_raises(self) -> None:
+        source = self.write("notes.txt", "x")
+        missing = self.root / "missing"
+        with self.assertRaises(ConversionError) as ctx:
+            convert_file(source, "md", output_dir=missing)
+        self.assertIn("Output folder is not available", str(ctx.exception))
+        self.assertFalse((self.root / "notes.md").exists())
+
+        not_a_folder = self.write("plain.txt", "x")
+        with self.assertRaises(ConversionError):
+            convert_file(source, "md", output_dir=not_a_folder)
+
+
+class MarkdownPreviewAndEditTests(TempDirTestCase):
+    def _docx_with_image(self, name: str = "doc.docx", heading: str = "Doc title") -> Path:
+        png = self.root / "pic.png"
+        png.write_bytes(TINY_PNG)
+        doc = Document()
+        doc.add_heading(heading, level=1)
+        p = doc.add_paragraph("Before image")
+        p.add_run().add_picture(str(png))
+        doc.add_paragraph("After image")
+        path = self.root / name
+        doc.save(str(path))
+        return path
+
+    def test_preview_txt_md_and_docx(self) -> None:
+        txt = self.write("hello.txt", "Hello\r\nworld")
+        markdown, warnings = markdown_preview(txt)
+        self.assertEqual(markdown, "Hello\nworld\n")
+        self.assertEqual(warnings, [])
+
+        md_file = self.write("note.md", "# Note\n\nBody")
+        markdown, warnings = markdown_preview(md_file)
+        self.assertEqual(markdown, "# Note\n\nBody")
+        self.assertEqual(warnings, [])
+
+        doc = Document()
+        doc.add_heading("Doc title", level=1)
+        doc.add_paragraph("A paragraph.")
+        docx_path = self.root / "doc.docx"
+        doc.save(str(docx_path))
+        markdown, warnings = markdown_preview(docx_path)
+        self.assertIn("# Doc title", markdown)
+        self.assertIn("A paragraph.", markdown)
+        self.assertEqual(warnings, [])
+
+    def test_preview_docx_image_links_without_writing_files(self) -> None:
+        docx_path = self._docx_with_image()
+        markdown, warnings = markdown_preview(docx_path)
+        self.assertIn("](image1.png)", markdown)
+        self.assertEqual(warnings, [])
+        self.assertFalse((self.root / "doc_files").exists())
+        self.assertFalse(any("_files" in p.name for p in self.root.iterdir()))
+
+    def test_preview_errors(self) -> None:
+        bad = self.write("broken.docx", "not a zip")
+        with self.assertRaises(ConversionError):
+            markdown_preview(bad)
+        with self.assertRaises(ConversionError):
+            markdown_preview(self.root / "missing.txt")
+        pdf = self.write("paper.pdf", "%PDF")
+        with self.assertRaises(ConversionError):
+            markdown_preview(pdf)
+
+    def test_edited_markdown_saved_as_md(self) -> None:
+        source = self.write("notes.txt", "original text")
+        edited = "# Edited title\n\nNew **content** here.\n"
+        result = convert_file(source, "md", markdown_text=edited)
+        self.assertEqual(result.output, self.root / "notes.md")
+        self.assertFalse(result.renamed)
+        self.assertEqual(result.output.read_text(encoding="utf-8"), edited)
+        self.assertEqual(source.read_text(encoding="utf-8"), "original text")
+
+    def test_edited_markdown_in_output_folder_auto_renames(self) -> None:
+        source = self.write("src/notes.txt", "orig")
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        (out_dir / "notes.md").write_text("KEEP", encoding="utf-8")
+        result = convert_file(source, "md", output_dir=out_dir, markdown_text="# New\n")
+        self.assertEqual(result.output, out_dir / "notes (1).md")
+        self.assertTrue(result.renamed)
+        self.assertEqual((out_dir / "notes.md").read_text(encoding="utf-8"), "KEEP")
+        self.assertFalse((source.parent / "notes.md").exists())
+
+    def test_edited_markdown_to_txt_uses_edits(self) -> None:
+        source = self.write("notes.md", "# Original\n\nOriginal body\n")
+        edited = "# Edited\n\nSome **bold** words and [a link](https://example.com).\n"
+        result = convert_file(source, "txt", markdown_text=edited)
+        self.assertEqual(result.output, self.root / "notes.txt")
+        text = result.output.read_text(encoding="utf-8")
+        self.assertIn("Edited", text)
+        self.assertIn("Some bold words and a link (https://example.com).", text)
+        self.assertNotIn("Original", text)
+        self.assertNotIn("**", text)
+
+    def test_edited_markdown_to_docx_uses_edits(self) -> None:
+        source = self.write("notes.txt", "original plain")
+        edited = "# Edited Heading\n\nA paragraph with **bold** text.\n\n- one\n- two\n"
+        result = convert_file(source, "docx", markdown_text=edited)
+        self.assertEqual(result.output, self.root / "notes.docx")
+        doc = Document(str(result.output))
+        styles = [(p.style.name, p.text) for p in doc.paragraphs if p.text.strip()]
+        self.assertIn(("Heading 1", "Edited Heading"), styles)
+        self.assertIn(("List Bullet", "one"), styles)
+        self.assertIn(("List Bullet", "two"), styles)
+        bold_texts = [r.text for p in doc.paragraphs for r in p.runs if r.bold]
+        self.assertIn("bold", bold_texts)
+        self.assertNotIn("original plain", "\n".join(p.text for p in doc.paragraphs))
+
+    def test_edited_same_format_md_saves_renamed_copy(self) -> None:
+        source = self.write("note.md", "# Original\n")
+        result = convert_file(source, "md", markdown_text="# Changed\n")
+        self.assertEqual(result.output, self.root / "note (1).md")
+        self.assertTrue(result.renamed)
+        self.assertEqual(source.read_text(encoding="utf-8"), "# Original\n")
+        self.assertEqual(result.output.read_text(encoding="utf-8"), "# Changed\n")
+
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        copy_result = convert_file(source, "md", output_dir=out_dir, markdown_text="# Changed\n")
+        self.assertEqual(copy_result.output, out_dir / "note.md")
+        self.assertFalse(copy_result.renamed)
+
+    def test_edited_docx_to_md_extracts_images_and_rewrites_links(self) -> None:
+        docx_path = self._docx_with_image()
+        preview, _ = markdown_preview(docx_path)
+        self.assertIn("](image1.png)", preview)
+        edited = preview + "\n\nEdited paragraph.\n"
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+
+        result = convert_file(docx_path, "md", output_dir=out_dir, markdown_text=edited)
+        self.assertEqual(result.output, out_dir / "doc.md")
+        self.assertTrue((out_dir / "doc_files" / "image1.png").is_file())
+        text = result.output.read_text(encoding="utf-8")
+        self.assertIn("](doc_files/image1.png)", text)
+        self.assertNotIn("](image1.png)", text)
+        self.assertIn("Edited paragraph.", text)
+
+    def test_edited_docx_to_md_uses_auto_renamed_assets_folder(self) -> None:
+        docx_path = self._docx_with_image()
+        preview, _ = markdown_preview(docx_path)
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        (out_dir / "doc.md").write_text("existing", encoding="utf-8")
+
+        result = convert_file(docx_path, "md", output_dir=out_dir, markdown_text=preview + "\nEdited.\n")
+        self.assertEqual(result.output, out_dir / "doc (1).md")
+        self.assertTrue(result.renamed)
+        assets_dir = out_dir / "doc (1)_files"
+        self.assertTrue((assets_dir / "image1.png").is_file())
+        text = result.output.read_text(encoding="utf-8")
+        expected_link = quote("doc (1)_files/image1.png", safe="/")
+        self.assertIn(f"]({expected_link})", text)
+        self.assertNotIn("](doc_files/", text)
+
+    def test_edited_docx_to_docx_keeps_embedded_image(self) -> None:
+        docx_path = self._docx_with_image()
+        preview, _ = markdown_preview(docx_path)
+        edited = preview + "\n\nTail paragraph.\n"
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+
+        result = convert_file(docx_path, "docx", output_dir=out_dir, markdown_text=edited)
+        self.assertEqual(result.output, out_dir / "doc.docx")
+        self.assertFalse(result.renamed)
+        new_doc = Document(str(result.output))
+        self.assertEqual(len(new_doc.inline_shapes), 1)
+        texts = [p.text for p in new_doc.paragraphs]
+        self.assertIn("Tail paragraph.", texts)
+        self.assertIn("Before image", "\n".join(texts))
+        # The original source file is untouched.
+        self.assertEqual(len(Document(str(docx_path)).inline_shapes), 1)
+
+    def test_edited_docx_without_image_links_writes_no_assets_folder(self) -> None:
+        docx_path = self._docx_with_image()
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        result = convert_file(
+            docx_path, "md", output_dir=out_dir, markdown_text="# Text only\n"
+        )
+        self.assertEqual(result.output, out_dir / "doc.md")
+        self.assertEqual(result.output.read_text(encoding="utf-8"), "# Text only\n")
+        self.assertFalse((out_dir / "doc_files").exists())
+
+    def test_edited_docx_to_txt_uses_edits(self) -> None:
+        docx_path = self._docx_with_image()
+        result = convert_file(
+            docx_path, "txt", markdown_text="# Changed\n\nBody **bold** words.\n"
+        )
+        self.assertEqual(result.output, self.root / "doc.txt")
+        text = result.output.read_text(encoding="utf-8")
+        self.assertIn("Changed", text)
+        self.assertIn("Body bold words.", text)
+        self.assertNotIn("#", text)
+        self.assertNotIn("**", text)
 
 
 if __name__ == "__main__":

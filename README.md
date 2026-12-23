@@ -1,6 +1,6 @@
 # File Converter
 
-A small offline Windows desktop app for converting documents between **plain text (TXT)**, **Markdown (MD)** and **Word (DOCX)**. Built with Python and PySide6, it converts batches of files in place, never overwrites existing outputs, and ships as a single `FileConverter.exe`.
+A small offline Windows desktop app for converting documents between **plain text (TXT)**, **Markdown (MD)** and **Word (DOCX)**. Built with Python and PySide6, it converts batches of files, lets you review and edit each file's Markdown preview before saving, never overwrites existing outputs, and ships as a single `FileConverter.exe`.
 
 ![formats](https://img.shields.io/badge/formats-TXT%20%C2%B7%20MD%20%C2%B7%20DOCX-4F46E5) ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-64748B)
 
@@ -8,29 +8,41 @@ A small offline Windows desktop app for converting documents between **plain tex
 
 - **Any-direction conversion** between `.txt`, `.md` / `.markdown` and `.docx`.
 - **Batch workflow** — drag and drop files anywhere on the window, drop them on the upload card, or pick many files at once with **Add Files…** (`Ctrl+O`).
-- **Live per-file status** — each row shows format, location and what will happen (`Ready`, `Already …`, `Skipped — duplicate name`, `Converting…`, `Done → file`, `Failed — reason`).
+- **Editable Markdown preview** — selecting any supported file shows its Markdown in the side editor, whatever the target format. Edit it in place and **Convert** saves your edited content to MD, TXT or DOCX; unedited files convert normally. Previews are generated when a file is selected, and an unreadable file shows the error right in the editor.
+- **Choose an output folder (optional)** — by default converted files are saved next to their source. Use **Choose Folder…** to send every output (and any extracted DOCX image folder) to one folder instead; the choice is remembered between launches and restored on startup. **Use Source Folders** resets it.
+- **Live per-file status** — each row shows format, location and what will happen (`Ready`, `Edited — save as …`, `Already …`, `Skipped — duplicate name`, `Converting…`, `Done → file`, `Failed — reason`).
 - **Duplicate-name handling** — files with the same base name (case-insensitive) are reduced to one per name. Priority is **DOCX > MD > TXT**; ties keep the file added first. The skipped copies are listed with the file that was kept.
-- **Never overwrites** — results are saved next to the source file. If a file with the output name already exists, the new output is auto-renamed `name (1).ext`, `name (2).ext`, … and the log explains why.
+- **Never overwrites** — if a file with the output name already exists (beside the source or in the chosen output folder), the new output is auto-renamed `name (1).ext`, `name (2).ext`, … and the log explains why. Editing a file that is already in the target format (for example MD → MD) saves a new copy rather than touching the original.
 - **Ordered/unordered lists, tables, links, code blocks** survive Markdown → Word as real Word structures (including native Word numbering), and Word → Markdown extracts embedded images to a sibling `<name>_files\` folder.
 - **Background conversion** in a worker thread with progress bar, activity log and partial-failure reporting; the UI stays responsive.
 - **Open Output Folder** button, and double-click a finished row to open its converted file.
+- **Unsaved-edit protection** — if you have modified previews, the app asks before discarding them when you remove files, clear the list or close the window. Untouched previews are discarded silently.
 - Keyboard shortcuts: `Ctrl+O` add files, `Ctrl+Enter` / `Ctrl+Return` convert, `Delete` / `Backspace` remove selected rows.
 
 ## Conversion matrix
 
 | Source | → TXT | → Markdown | → DOCX |
 | --- | --- | --- | --- |
-| **TXT** | already TXT | copy text verbatim as Markdown | headings/paragraphs as plain Word paragraphs |
-| **Markdown** | strip Markdown syntax to readable text | already Markdown | styled Word document (headings, emphasis, lists, tables, code, links, images) |
-| **DOCX** | readable plain text | Markdown with headings, lists, tables, quotes, code, links and images | already DOCX |
+| **TXT** | already TXT | copy text verbatim as Markdown (editable first) | headings/paragraphs as plain Word paragraphs |
+| **Markdown** | strip Markdown syntax to readable text | already Markdown (editing saves a changed copy) | styled Word document (headings, emphasis, lists, tables, code, links, images) |
+| **DOCX** | readable plain text | Markdown with headings, lists, tables, quotes, code, links and images (editable first) | already DOCX |
 
 Details worth knowing:
 
+- **Editable Markdown** — every file gets a Markdown preview in the editor panel when selected: TXT is shown as its text, MD as its own source, DOCX as its Markdown rendering. Edits are kept per file while you switch targets, and **Convert** uses your edited Markdown for whichever target is selected (MD writes it as Markdown, TXT strips the Markdown syntax, DOCX builds a Word document from it). **Reset Edits** restores the generated preview. After a successful save the edit is cleared.
+- **DOCX preview images** — the preview links embedded images as `image1.ext`, `image2.ext`, … without writing anything. When saved as Markdown, images are extracted to `<output-name>_files\` beside the output and the links are rewritten to the final folder; when saved as DOCX, the images are embedded from a temporary extraction folder. The original document is never changed.
 - **TXT → MD** keeps the text verbatim (newlines normalized to LF, UTF-8 output, trailing newline ensured). Plain text is valid Markdown, so no markers are invented.
 - **MD → TXT** parses CommonMark/GFM (tables, strikethrough) and emits readable plain text: heading markers, emphasis markers, list/quote/code markers and image syntax are removed, link URLs are kept in parentheses where useful.
 - **Text encoding** — input files with a UTF-8/UTF-16/UTF-32 BOM are decoded directly; otherwise UTF-8 is tried, then `cp1252`, then `latin-1`. Outputs are always UTF-8 with LF newlines.
-- **Images** — DOCX → MD extracts embedded images into `<output-name>_files\` beside the output and links them relatively. MD → DOCX embeds local images and scales them to fit the page. Remote (`http(s)`) or missing images are not downloaded; a warning is recorded in the Activity log.
+- **Images** — DOCX → MD extracts embedded images into `<output-name>_files\` beside the output (or in the chosen output folder) and links them relatively. MD → DOCX embeds local images and scales them to fit the page. Remote (`http(s)`) or missing images are not downloaded; a warning is recorded in the Activity log.
 - **DOCX → MD → DOCX** round-trips the supported structures; tables and code styles remain recognisable across round-trips.
+
+## Output folder
+
+- Default: each converted file is saved next to its source (`name (1).ext` on conflict).
+- **Choose Folder…** sets one destination for every output, including `<output-name>_files\` image folders. Names already present in that folder are never overwritten — the output gets ` (1)`, ` (2)`… and the log notes it was renamed in the output folder.
+- The chosen folder is saved in the app settings (`QSettings`) and restored at the next launch. If the folder no longer exists at startup, the app falls back to source folders and notes it in the Activity log.
+- **Use Source Folders** clears the saved choice. The folder controls are locked while a conversion is running.
 
 ## Duplicate-name rule
 
@@ -40,7 +52,13 @@ When several added files share the same base name (e.g. `Report.txt`, `Report.md
 2. If formats tie, the file added first wins.
 3. The other files stay visible in the list as `Skipped — duplicate name (kept <winner>)` and are never converted.
 
-If the surviving file is already in the selected target format, it is marked `Already <format> — kept as is` and nothing is written for it.
+If the surviving file is already in the selected target format, it is marked `Already <format> — kept as is` and nothing is written for it. Editing its Markdown preview changes the row to `Edited — save as <format>`; converting then saves your edits as a new auto-renamed copy (or into the chosen output folder) and leaves the original untouched.
+
+## Unsaved edits
+
+- Edits are tracked per file and survive switching the target format, since the edited Markdown is the source for every target. They are cleared for a file after it converts successfully, or when you click **Reset Edits** on the selected file.
+- If you have modified previews, the app asks for confirmation before discarding them when you remove the selected files, clear the list, or close the window (or stop a running conversion). Untouched previews are discarded silently.
+- Conversion runs in a background thread; while it is in progress the editor and file/folder controls are locked.
 
 ## Limitations
 
@@ -58,8 +76,10 @@ Typical flow:
 
 1. Drag files onto the window (or click **Add Files…**). Unsupported items and already-listed paths are ignored and noted in **Activity**.
 2. Pick the target format (**Plain text · TXT**, **Markdown · MD** or **Word · DOCX**). Rows update immediately, including duplicate outcomes.
-3. Press **Convert** (or `Ctrl+Enter`). Watch progress per row and in the status line.
-4. Outputs appear in each source file's folder. **Open Output Folder** opens the folder of the most recently converted file; double-clicking a `Done → …` row opens that output.
+3. Optionally click **Choose Folder…** to pick a destination folder for all outputs.
+4. Select a file to preview and edit its Markdown on the right; edits are applied when you convert. **Reset Edits** discards edits for the selected file.
+5. Press **Convert** (or `Ctrl+Enter`). Watch progress per row and in the status line.
+6. Outputs appear in each source file's folder or in the chosen output folder. **Open Output Folder** opens the folder of the most recently converted file; double-clicking a `Done → …` row opens that output.
 
 ## Project layout
 
@@ -72,7 +92,7 @@ File-Converter/
 │  ├─ docx_read.py         # DOCX→Markdown walker
 │  ├─ docx_write.py        # Markdown/TXT→DOCX writer
 │  ├─ theme.py             # embedded QSS theme
-│  └─ ui.py                # PySide6 window, drag & drop, table, worker thread
+│  └─ ui.py                # PySide6 window, drag & drop, table, Markdown editor, output folder, worker thread
 ├─ assets/                 # app icon (.ico / .png)
 ├─ scripts/make_icon.py    # regenerates the icon assets
 ├─ tests/
@@ -106,8 +126,8 @@ py -3 -m venv myenv
 .\myenv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-- `tests/test_core.py` — 22 tests: planning/dedupe, auto-rename, every conversion direction, images, tables, lists, code, corrupt DOCX, round-trips.
-- `tests/test_ui.py` — 15 offscreen UI tests: adding/ignoring files, drop events, dedupe and target switching, remove/clear, conversions through the worker thread, no-overwrite auto-renaming, partial failure handling, shortcuts.
+- `tests/test_core.py` — 40 tests: planning/dedupe, auto-rename, output-folder routing and validation, every conversion direction, Markdown previews, edited-Markdown conversion (to MD/TXT/DOCX, including DOCX image handling and same-format copies), images, tables, lists, code, corrupt DOCX, round-trips.
+- `tests/test_ui.py` — 35 offscreen UI tests: adding/ignoring files, drop events, dedupe and target switching, remove/clear, conversions through the worker thread, no-overwrite auto-renaming, partial failure handling, shortcuts, output-folder selection/persistence/fallback, preview generation on selection, inline editing, edits applied to each target, edit reset, discard confirmations and close behaviour.
 
 The UI tests set `QT_QPA_PLATFORM=offscreen` automatically, so they also run without a visible desktop.
 
@@ -117,7 +137,7 @@ The UI tests set `QT_QPA_PLATFORM=offscreen` automatically, so they also run wit
 .\build.ps1
 ```
 
-This runs `myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec` and writes `dist\FileConverter.exe` (about 49 MB). Equivalent manual command:
+This runs `myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec` and writes `dist\FileConverter.exe` (about 49 MB, 49.4 MB as built for v1.1.0). Equivalent manual command:
 
 ```powershell
 .\myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec
