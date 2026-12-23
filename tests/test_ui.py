@@ -50,6 +50,8 @@ class UiTestBase(unittest.TestCase):
     def tearDown(self) -> None:
         # Tests that intentionally leave edits behind should never block teardown.
         self.window._edits.clear()
+        self.window._suggestion_meta.clear()
+        self.window.editor_window.hide()
         self.window.close()
         self.app.processEvents()
         self._tmp.cleanup()
@@ -88,8 +90,28 @@ class UiTestBase(unittest.TestCase):
         self.window.table.selectRow(index)
         self.app.processEvents()
 
+    def editor_window(self):
+        return self.window.editor_window
+
+    def editor(self):
+        return self.window.editor_window.editor
+
+    def open_editor(self, name: str) -> None:
+        self.select_row(self.row_index(name))
+        self.open_selected_editor()
+
+    def open_selected_editor(self) -> None:
+        self.assertTrue(
+            self.window.edit_btn.isEnabled(), "Edit Markdown button is disabled"
+        )
+        self.window.edit_btn.click()
+        self.app.processEvents()
+        self.assertTrue(self.window.editor_window.isVisible())
+
     def edit_selected(self, text: str) -> None:
-        self.window.editor.setPlainText(text)
+        if not self.window.editor_window.isVisible():
+            self.open_selected_editor()
+        self.window.editor_window.editor.setPlainText(text)
         self.app.processEvents()
 
     def row_index(self, name: str) -> int:
@@ -392,13 +414,23 @@ class UiTestCase(UiTestBase):
         self.assertFalse(results[0][2])
         self.assertIn("Already a Markdown file.", results[0][3])
 
-    def test_shortcuts_are_wired_to_conversion(self) -> None:
+    def test_shortcuts_are_wired_to_editor_and_conversion(self) -> None:
         source = self.write("short.txt", "keyboard")
         self.window._on_files_dropped([str(source)])
         self.assertTrue(self.window.convert_btn.isEnabled())
 
         shortcuts = {s.key().toString(): s for s in self.window._shortcuts}
-        self.assertEqual(set(shortcuts), {"Ctrl+O", "Ctrl+Return", "Ctrl+Enter"})
+        self.assertEqual(set(shortcuts), {"Ctrl+O", "Ctrl+E", "Ctrl+Return", "Ctrl+Enter"})
+
+        self.select_row(0)
+        self.assertTrue(self.window.edit_btn.isEnabled())
+        shortcuts["Ctrl+E"].activated.emit()
+        self.app.processEvents()
+        self.assertTrue(self.window.editor_window.isVisible())
+        self.assertEqual(self.editor_window().file_label.text(), "short.txt")
+        self.editor_window().close_btn.click()
+        self.app.processEvents()
+        self.assertFalse(self.window.editor_window.isVisible())
 
         loop = QEventLoop()
         self.window.conversionFinished.connect(lambda *_: loop.quit())
@@ -542,13 +574,58 @@ class OutputFolderUiTests(UiTestBase):
         self.assertEqual(self.row_for("note.md")[2], "Done → note.md")
         self.assertNotIn("auto-renamed", self.window.log_view.toPlainText())
 
+    def test_output_folder_change_refreshes_editor_without_clobbering_edits(self) -> None:
+        source = self.write("note.txt", "plain")
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("note.txt")
+        self.editor().setPlainText("# Custom heading\n\nEdited body.\n")
+        self.app.processEvents()
+        self.assertEqual(self.row_for("note.txt")[2], "Edited — save as MD")
+
+        out = self._out_dir()
+        self.window._set_output_folder(out)
+        self.assertTrue(self.window.editor_window.isVisible())
+        self.assertEqual(self.editor().toPlainText(), "# Custom heading\n\nEdited body.\n")
+        self.assertEqual(self.row_for("note.txt")[2], "Edited — save as MD")
+
 
 class EditorUiTests(UiTestBase):
-    def test_preview_appears_on_selection_for_txt_md_docx(self) -> None:
+    def test_edit_button_state_follows_selection(self) -> None:
+        first = self.write("one.txt", "one")
+        second = self.write("two.md", "# Two\n")
+        dup_txt = self.write("Report.txt", "plain report")
+        dup_md = self.write("Report.md", "# Report\n")
+        self.window._on_files_dropped([str(first), str(second), str(dup_txt), str(dup_md)])
+
+        self.assertFalse(self.window.edit_btn.isEnabled())
+        self.assertFalse(self.window.editor_window.isVisible())
+
+        self.select_row(self.row_index("one.txt"))
+        self.assertTrue(self.window.edit_btn.isEnabled())
+        # Selecting a row no longer opens the inline editor by itself.
+        self.assertFalse(self.window.editor_window.isVisible())
+        self.assertFalse(hasattr(self.window, "editor_panel"))
+        self.assertFalse(hasattr(self.window, "editor"))
+
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        self.window.table.selectionModel().select(
+            self.window.table.model().index(self.row_index("two.md"), 0), flags
+        )
+        self.app.processEvents()
+        self.assertEqual(len(self.window._selected_keys()), 2)
+        self.assertFalse(self.window.edit_btn.isEnabled())
+
+        # A skipped duplicate is never editable; the kept winner is.
+        self.select_row(self.row_index("Report.txt"))
+        self.assertFalse(self.window.edit_btn.isEnabled())
+        self.select_row(self.row_index("Report.md"))
+        self.assertTrue(self.window.edit_btn.isEnabled())
+
+    def test_editor_opens_in_large_resizable_window_and_switches_files(self) -> None:
         from docx import Document
 
         txt = self.write("hello.txt", "Hello\nworld")
-        md = self.write("note.md", "# Note\n\nBody")
+        md = self.write("note.md", "# Note\n\nBody text.")
         docx_path = self.root / "guide.docx"
         doc = Document()
         doc.add_heading("Guide", level=1)
@@ -556,117 +633,271 @@ class EditorUiTests(UiTestBase):
         doc.save(str(docx_path))
 
         self.window._on_files_dropped([str(txt), str(md), str(docx_path)])
-        # Nothing selected yet: editor is read-only with a hint.
-        self.assertTrue(self.window.editor.isReadOnly())
-        self.assertIn("Select a file", self.window.editor_info_label.text())
+        self.assertFalse(self.window.editor_window.isVisible())
 
-        self.select_row(self.row_index("hello.txt"))
-        self.assertFalse(self.window.editor.isReadOnly())
-        self.assertEqual(self.window.editor.toPlainText(), "Hello\nworld\n")
-        self.assertEqual(self.window.editor_file_label.text(), "hello.txt")
-        self.assertIn("Editable Markdown", self.window.editor_info_label.text())
-        self.assertIn("Markdown", self.window.editor_info_label.text())
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
+        self.open_editor("hello.txt")
+        win = self.editor_window()
+        self.assertTrue(win.isWindow())
+        self.assertTrue(bool(win.windowFlags() & Qt.WindowType.Window))
+        self.assertGreaterEqual(win.minimumWidth(), 760)
+        self.assertGreaterEqual(win.minimumHeight(), 560)
+        self.assertGreaterEqual(win.width(), 1000)
+        self.assertGreaterEqual(win.height(), 740)
+        self.assertFalse(win.editor.isReadOnly())
+        self.assertEqual(win.editor.toPlainText(), "Hello\nworld\n")
+        self.assertEqual(win.file_label.text(), "hello.txt")
+        self.assertIn("hello.txt", win.windowTitle())
+        self.assertIn(str(txt), win.path_label.text())
+        self.assertIn("Markdown", win.target_label.text())
+        self.assertIn("Editable Markdown", win.info_label.text())
+        self.assertIn("Markdown", win.info_label.text())
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertTrue(win.suggest_btn.isEnabled())
+        self.assertEqual(
+            win.hint_label.text(),
+            "Changes are applied when you click Convert in the main window.",
+        )
 
+        # Selecting another file refreshes the open editor window in place.
         self.select_row(self.row_index("note.md"))
-        self.assertEqual(self.window.editor.toPlainText(), "# Note\n\nBody")
-        self.assertEqual(self.window.editor_file_label.text(), "note.md")
-        self.assertFalse(self.window.editor.isReadOnly())
+        self.assertTrue(win.isVisible())
+        self.assertEqual(win.editor.toPlainText(), "# Note\n\nBody text.")
+        self.assertEqual(win.file_label.text(), "note.md")
+        self.assertFalse(win.editor.isReadOnly())
 
         self.select_row(self.row_index("guide.docx"))
-        text = self.window.editor.toPlainText()
+        text = win.editor.toPlainText()
         self.assertIn("# Guide", text)
         self.assertIn("From Word.", text)
-        self.assertEqual(self.window.editor_file_label.text(), "guide.docx")
-        self.assertFalse(self.window.editor.isReadOnly())
+        self.assertEqual(win.file_label.text(), "guide.docx")
+        self.assertFalse(win.editor.isReadOnly())
 
-    def test_editor_disabled_for_duplicate_and_multi_selection(self) -> None:
-        txt = self.write("Report.txt", "plain")
-        md = self.write("Report.md", "# Report")
-        self.window._on_files_dropped([str(txt), str(md)])
+        # Closing the window hides it; the main window stays open.
+        win.close_btn.click()
+        self.app.processEvents()
+        self.assertFalse(win.isVisible())
+        self.assertTrue(self.window.isVisible())
 
-        self.select_row(self.row_index("Report.txt"))  # duplicate; Report.md wins
-        self.assertTrue(self.window.editor.isReadOnly())
-        self.assertEqual(self.window.editor.toPlainText(), "")
-        info = self.window.editor_info_label.text()
-        self.assertIn("duplicate", info.lower())
-        self.assertIn("Report.md", info)
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
-
-        # Add the other row to the selection -> multi-selection disables editing.
-        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
-        self.window.table.selectionModel().select(
-            self.window.table.model().index(self.row_index("Report.md"), 0), flags
+    def test_auto_suggest_on_open_marks_edited_and_undo_reset_restore(self) -> None:
+        source = self.write(
+            "plan.txt",
+            "PROJECT PLAN\n\n"
+            "Goals\n\n"
+            "* one\n* two\n\n"
+            "1) First\n2) Second\n",
         )
-        self.app.processEvents()
-        self.assertEqual(len(self.window._selected_keys()), 2)
-        self.assertTrue(self.window.editor.isReadOnly())
-        self.assertIn("single file", self.window.editor_info_label.text().lower())
-
-    def test_editor_preview_error_for_corrupt_docx(self) -> None:
-        bad = self.write("broken.docx", "not a zip file")
-        self.window._on_files_dropped([str(bad)])
-        self.select_row(0)
-
-        self.assertTrue(self.window.editor.isReadOnly())
-        self.assertEqual(self.window.editor.toPlainText(), "")
-        self.assertIn("Cannot preview:", self.window.editor_info_label.text())
-        self.assertEqual(self.window.editor_file_label.text(), "broken.docx")
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
-
-        # Conversion is still attempted and reported as a failed row.
-        ok, failed = self.convert_and_wait()
-        self.assertEqual((ok, failed), (0, 1))
-        self.assertTrue(self.row_for("broken.docx")[2].startswith("Failed —"))
-
-    def test_preview_regenerates_when_source_changes_on_disk(self) -> None:
-        source = self.write("live.md", "# v1\n")
+        original = "PROJECT PLAN\n\nGoals\n\n* one\n* two\n\n1) First\n2) Second\n"
+        suggested = (
+            "# PROJECT PLAN\n\n"
+            "## Goals\n\n"
+            "- one\n- two\n\n"
+            "1. First\n2. Second\n"
+        )
         self.window._on_files_dropped([str(source)])
-        self.select_row(0)
-        self.assertEqual(self.window.editor.toPlainText(), "# v1\n")
+        self.open_editor("plan.txt")
 
-        source.write_text("# version 2\n", encoding="utf-8")
-        self.window._sync_editor()
+        win = self.editor_window()
+        key = self.window._selected_keys()[0]
+        self.assertEqual(win.editor.toPlainText(), suggested)
+        self.assertEqual(self.window._edits[key], suggested)
+        self.assertEqual(self.row_for("plan.txt")[2], "Edited — save as MD")
+        self.assertIn("1 edited", self.window.count_label.text())
+        self.assertIn(
+            "Ready to convert 1 file to Markdown (1 edited).",
+            self.window.status_label.text(),
+        )
+        info = win.info_label.text()
+        self.assertIn("Structure suggested:", info)
+        self.assertIn("detected 2 headings", info)
+        self.assertIn("formatted 4 list items", info)
+        self.assertIn("Ctrl+Z", info)
+        self.assertTrue(win.reset_btn.isEnabled())
+        self.assertTrue(win.suggest_btn.isEnabled())
+        self.assertFalse(win.editor.isReadOnly())
+
+        # Ctrl+Z undoes the automatic suggestion as one edit.
+        win.editor.undo()
         self.app.processEvents()
-        self.assertEqual(self.window.editor.toPlainText(), "# version 2\n")
+        self.assertEqual(win.editor.toPlainText(), original)
+        self.assertNotIn(key, self.window._edits)
+        self.assertNotIn(key, self.window._suggestion_meta)
+        self.assertEqual(self.row_for("plan.txt")[2], "Ready — convert to MD")
+        self.assertNotIn("edited", self.window.count_label.text().lower())
+        self.assertFalse(win.reset_btn.isEnabled())
+        info = win.info_label.text()
+        self.assertIn("Editable Markdown", info)
+        self.assertNotIn("Structure suggested:", info)
+
+        # "Suggest Structure" re-runs on the current editor text; Reset restores original.
+        win.suggest_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), suggested)
+        self.assertEqual(self.row_for("plan.txt")[2], "Edited — save as MD")
+        self.assertIn("Structure suggested:", win.info_label.text())
+        self.assertTrue(win.reset_btn.isEnabled())
+
+        win.reset_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), original)
+        self.assertNotIn(key, self.window._edits)
+        self.assertNotIn(key, self.window._suggestion_meta)
+        self.assertEqual(self.row_for("plan.txt")[2], "Ready — convert to MD")
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertIn("Editable Markdown", win.info_label.text())
+        self.assertNotIn("Structure suggested:", win.info_label.text())
+
+    def test_suggest_structure_button_on_manual_edit_and_noop_notice(self) -> None:
+        source = self.write("notes.md", "# Notes\n\nA body paragraph.\n")
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("notes.md")
+        win = self.editor_window()
+        key = self.window._selected_keys()[0]
+        # Already-clean Markdown is left untouched by the automatic suggestion.
+        self.assertEqual(win.editor.toPlainText(), "# Notes\n\nA body paragraph.\n")
+        self.assertNotIn(key, self.window._edits)
+        self.assertEqual(self.row_for("notes.md")[2], "Already Markdown — kept as is")
+        self.assertFalse(win.reset_btn.isEnabled())
+
+        win.editor.setPlainText("# Notes\n\n* first\n* second\n")
+        self.app.processEvents()
+        self.assertEqual(self.row_for("notes.md")[2], "Edited — save as MD")
+        self.assertTrue(win.reset_btn.isEnabled())
+
+        win.suggest_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# Notes\n\n- first\n- second\n")
+        self.assertEqual(self.row_for("notes.md")[2], "Edited — save as MD")
+        info = win.info_label.text()
+        self.assertIn("Edited — Convert will save your changes as Markdown.", info)
+        self.assertIn("Structure suggested: formatted 2 list items", info)
+        self.assertTrue(win.reset_btn.isEnabled())
+
+        # Running it again with nothing further to tidy shows a no-op notice.
+        win.suggest_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# Notes\n\n- first\n- second\n")
+        self.assertEqual(self.row_for("notes.md")[2], "Edited — save as MD")
+        info = win.info_label.text()
+        self.assertIn(
+            "No further structural changes suggested — the Markdown already looks structured.",
+            info,
+        )
+        self.assertIn("Edited —", info)
+        self.assertTrue(win.reset_btn.isEnabled())
+
+        win.reset_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# Notes\n\nA body paragraph.\n")
+        self.assertEqual(self.row_for("notes.md")[2], "Already Markdown — kept as is")
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertNotIn("No further structural", win.info_label.text())
+        self.assertIn("Editable Markdown", win.info_label.text())
+
+    def test_reset_edits_and_typing_original_clears_dirty_state(self) -> None:
+        source = self.write("plain.txt", "hello")
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("plain.txt")
+        win = self.editor_window()
+
+        win.editor.setPlainText("# Changed")
+        self.app.processEvents()
+        self.assertTrue(win.reset_btn.isEnabled())
+        self.assertEqual(self.row_for("plain.txt")[2], "Edited — save as MD")
+        self.assertIn("1 edited", self.window.count_label.text())
+
+        win.reset_btn.click()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "hello\n")
+        self.assertEqual(self.row_for("plain.txt")[2], "Ready — convert to MD")
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertNotIn("edited", self.window.count_label.text().lower())
+
+        key = self.window._selected_keys()[0]
+        win.editor.setPlainText("# Changed again")
+        self.app.processEvents()
+        self.assertIn(key, self.window._edits)
+        win.editor.setPlainText("hello\n")  # typing back the original text is not an edit
+        self.app.processEvents()
+        self.assertNotIn(key, self.window._edits)
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertEqual(self.row_for("plain.txt")[2], "Ready — convert to MD")
+
+    def test_closing_editor_keeps_edits_and_reopen_does_not_re_suggest(self) -> None:
+        source = self.write("draft.txt", "plain original")
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("draft.txt")
+        win = self.editor_window()
+        key = self.window._selected_keys()[0]
+        win.editor.setPlainText("# Draft\n\n* item one\n* item two\n")
+        self.app.processEvents()
+        edited = "# Draft\n\n* item one\n* item two\n"
+        self.assertEqual(self.window._edits[key], edited)
+
+        # Close button hides the editor without discarding edits.
+        win.close_btn.click()
+        self.app.processEvents()
+        self.assertFalse(win.isVisible())
+        self.assertEqual(self.window._edits[key], edited)
+        self.assertEqual(self.row_for("draft.txt")[2], "Edited — save as MD")
+
+        # Reopening keeps the existing edit and does not overwrite it with a suggestion.
+        self.open_selected_editor()
+        self.assertEqual(win.editor.toPlainText(), edited)
+        self.assertEqual(self.row_for("draft.txt")[2], "Edited — save as MD")
+        self.assertIn("Edited — Convert will save your changes as Markdown.", win.info_label.text())
+        self.assertNotIn("Structure suggested:", win.info_label.text())
+
+        # Escape closes the window too and still keeps the edits.
+        win._escape_shortcut.activated.emit()
+        self.app.processEvents()
+        self.assertFalse(win.isVisible())
+        self.assertEqual(self.window._edits[key], edited)
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        output = self.root / "draft.md"
+        self.assertEqual(output.read_text(encoding="utf-8"), edited)
+        self.assertEqual(self.row_for("draft.txt")[2], "Done → draft.md")
+        self.assertNotIn(key, self.window._edits)
+        self.assertIn("saved your edits", self.window.log_view.toPlainText())
 
     def test_editing_up_to_date_md_saves_renamed_copy(self) -> None:
-        source = self.write("note.md", "# Note\n\nOriginal.\n")
+        source = self.write("note.md", "# Note\n\nOriginal body.\n")
         self.window._on_files_dropped([str(source)])
         self.assertEqual(self.row_for("note.md")[2], "Already Markdown — kept as is")
         self.assertFalse(self.window.convert_btn.isEnabled())
 
-        self.select_row(0)
-        self.assertEqual(self.window.editor.toPlainText(), "# Note\n\nOriginal.\n")
-        self.edit_selected("# Note\n\nEdited before saving.\n")
+        self.open_editor("note.md")
+        win = self.editor_window()
+        self.assertEqual(win.editor.toPlainText(), "# Note\n\nOriginal body.\n")
+        win.editor.setPlainText("# Note\n\nEdited before saving.\n")
+        self.app.processEvents()
 
         self.assertEqual(self.row_for("note.md")[2], "Edited — save as MD")
         self.assertTrue(self.window.convert_btn.isEnabled())
-        self.assertTrue(self.window.reset_edit_btn.isEnabled())
+        self.assertTrue(win.reset_btn.isEnabled())
         self.assertIn("1 edited", self.window.count_label.text())
         self.assertIn(
             "Ready to convert 1 file to Markdown (1 edited).", self.window.status_label.text()
         )
         self.assertIn(
             "Edited — Convert will save your changes as Markdown.",
-            self.window.editor_info_label.text(),
+            win.info_label.text(),
         )
 
         ok, failed = self.convert_and_wait()
         self.assertEqual((ok, failed), (1, 0))
-        self.assertEqual(source.read_text(encoding="utf-8"), "# Note\n\nOriginal.\n")
+        self.assertEqual(source.read_text(encoding="utf-8"), "# Note\n\nOriginal body.\n")
         created = self.root / "note (1).md"
         self.assertTrue(created.is_file())
         self.assertEqual(created.read_text(encoding="utf-8"), "# Note\n\nEdited before saving.\n")
         self.assertEqual(self.row_for("note.md")[2], "Done → note (1).md")
         self.assertFalse(self.window.convert_btn.isEnabled())
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
+        self.assertFalse(win.reset_btn.isEnabled())
         log = self.window.log_view.toPlainText()
         self.assertIn("saved your edits", log)
         self.assertIn("auto-renamed because note.md already exists", log)
-        self.assertIn(
-            "Editable Markdown", self.window.editor_info_label.text()
-        )
+        self.assertIn("Editable Markdown", win.info_label.text())
 
     def test_edit_applies_when_converting_to_docx(self) -> None:
         from docx import Document
@@ -677,12 +908,14 @@ class EditorUiTests(UiTestBase):
         docx_button.click()
         self.app.processEvents()
 
-        self.select_row(0)
-        self.assertFalse(self.window.editor.isReadOnly())
-        self.assertEqual(self.window.editor.toPlainText(), "plain original\n")
-        self.edit_selected("# Draft title\n\nIntro with **bold** text.\n\n- first\n- second\n")
+        self.open_editor("draft.txt")
+        win = self.editor_window()
+        self.assertFalse(win.editor.isReadOnly())
+        self.assertEqual(win.editor.toPlainText(), "plain original\n")
+        win.editor.setPlainText("# Draft title\n\nIntro with **bold** text.\n\n- first\n- second\n")
+        self.app.processEvents()
         self.assertEqual(self.row_for("draft.txt")[2], "Edited — save as DOCX")
-        self.assertIn("Word document", self.window.editor_info_label.text())
+        self.assertIn("Word document", win.info_label.text())
 
         ok, failed = self.convert_and_wait()
         self.assertEqual((ok, failed), (1, 0))
@@ -698,18 +931,22 @@ class EditorUiTests(UiTestBase):
         self.assertNotIn("plain original", full)
         self.assertEqual(self.row_for("draft.txt")[2], "Done → draft.docx")
         self.assertEqual(source.read_text(encoding="utf-8"), "plain original")
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
+        self.assertFalse(win.reset_btn.isEnabled())
 
     def test_edit_applies_when_converting_to_txt(self) -> None:
         source = self.write("notes.md", "# Original\n\nOriginal body.\n")
         self.window._on_files_dropped([str(source)])
         self.window._set_target(TargetFormat.TXT)
-        self.select_row(0)
-        self.assertEqual(self.window.editor.toPlainText(), "# Original\n\nOriginal body.\n")
+        self.open_editor("notes.md")
+        win = self.editor_window()
+        self.assertEqual(win.editor.toPlainText(), "# Original\n\nOriginal body.\n")
 
-        self.edit_selected("# Changed\n\nSome **bold** words and [link](https://example.com).\n")
+        win.editor.setPlainText(
+            "# Changed\n\nSome **bold** words and [link](https://example.com).\n"
+        )
+        self.app.processEvents()
         self.assertEqual(self.row_for("notes.md")[2], "Edited — save as TXT")
-        self.assertIn("Plain text", self.window.editor_info_label.text())
+        self.assertIn("Plain text", win.info_label.text())
 
         ok, failed = self.convert_and_wait()
         self.assertEqual((ok, failed), (1, 0))
@@ -721,47 +958,32 @@ class EditorUiTests(UiTestBase):
         self.assertNotIn("Original", text)
         self.assertNotIn("**", text)
 
-    def test_reset_edits_and_typing_original_clears_dirty_state(self) -> None:
-        source = self.write("plain.txt", "hello")
-        self.window._on_files_dropped([str(source)])
-        self.select_row(0)
-        self.edit_selected("# Changed")
-        self.assertTrue(self.window.reset_edit_btn.isEnabled())
-        self.assertEqual(self.row_for("plain.txt")[2], "Edited — save as MD")
-        self.assertIn("1 edited", self.window.count_label.text())
-
-        self.window.reset_edit_btn.click()
-        self.app.processEvents()
-        self.assertEqual(self.window.editor.toPlainText(), "hello\n")
-        self.assertEqual(self.row_for("plain.txt")[2], "Ready — convert to MD")
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
-        self.assertNotIn("edited", self.window.count_label.text().lower())
-
-        key = self.window._selected_keys()[0]
-        self.edit_selected("# Changed again")
-        self.assertIn(key, self.window._edits)
-        self.edit_selected("hello\n")  # typing back the original text is not an edit
-        self.assertNotIn(key, self.window._edits)
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
-        self.assertEqual(self.row_for("plain.txt")[2], "Ready — convert to MD")
-
     def test_edits_persist_across_target_switch(self) -> None:
         source = self.write("swap.txt", "plain")
         self.window._on_files_dropped([str(source)])
-        self.select_row(0)
-        self.edit_selected("# Swapped\n\nBody.\n")
+        self.open_editor("swap.txt")
+        win = self.editor_window()
+        win.editor.setPlainText("# Swapped\n\nBody.\n")
+        self.app.processEvents()
         key = self.window._selected_keys()[0]
 
         self.window._set_target(TargetFormat.TXT)
+        self.app.processEvents()
         self.assertIn(key, self.window._edits)
         self.assertEqual(self.row_for("swap.txt")[2], "Edited — save as TXT")
         self.assertTrue(self.window.convert_btn.isEnabled())
-        self.assertIn("Plain text", self.window.editor_info_label.text())
-        self.assertEqual(self.window.editor.toPlainText(), "# Swapped\n\nBody.\n")
+        self.assertIn("Plain text", win.target_label.text())
+        self.assertIn("Plain text", win.info_label.text())
+        self.assertEqual(win.editor.toPlainText(), "# Swapped\n\nBody.\n")
+        self.assertTrue(win.isVisible())
+        self.assertTrue(win.reset_btn.isEnabled())
 
         self.window._set_target(TargetFormat.MD)
+        self.app.processEvents()
         self.assertIn(key, self.window._edits)
         self.assertEqual(self.row_for("swap.txt")[2], "Edited — save as MD")
+        self.assertIn("Markdown", win.target_label.text())
+        self.assertEqual(win.editor.toPlainText(), "# Swapped\n\nBody.\n")
 
     def test_remove_and_clear_confirm_before_discarding_edits(self) -> None:
         first = self.write("first.txt", "one")
@@ -772,6 +994,7 @@ class EditorUiTests(UiTestBase):
         self.edit_selected("# Edited one\n")
         key = self.window._selected_keys()[0]
         self.assertIn(key, self.window._edits)
+        self.assertTrue(self.window.editor_window.isVisible())
 
         with mock.patch.object(self.window, "_confirm_discard", return_value=False) as confirm:
             self.window.remove_btn.click()
@@ -779,6 +1002,7 @@ class EditorUiTests(UiTestBase):
             confirm.assert_called_once_with("remove the selected files", 1)
         self.assertIn("first.txt", [row[0] for row in self.rows()])
         self.assertIn(key, self.window._edits)
+        self.assertTrue(self.window.editor_window.isVisible())
 
         with mock.patch.object(self.window, "_confirm_discard", return_value=True):
             self.window.remove_btn.click()
@@ -786,7 +1010,8 @@ class EditorUiTests(UiTestBase):
         self.assertNotIn("first.txt", [row[0] for row in self.rows()])
         self.assertNotIn(key, self.window._edits)
         self.assertNotIn(key, self.window._previews)
-        self.assertTrue(self.window.editor.isReadOnly())
+        self.assertFalse(self.window.editor_window.isVisible())
+        self.assertFalse(self.editor_window().reset_btn.isEnabled())
 
         # Clearing with an edited file asks first.
         self.select_row(0)
@@ -799,6 +1024,7 @@ class EditorUiTests(UiTestBase):
             confirm.assert_called_once_with("clear the file list", 1)
         self.assertEqual(len(self.window._paths), 1)
         self.assertIn(second_key, self.window._edits)
+        self.assertTrue(self.window.editor_window.isVisible())
 
         with mock.patch.object(self.window, "_confirm_discard", return_value=True):
             self.window.clear_btn.click()
@@ -806,8 +1032,189 @@ class EditorUiTests(UiTestBase):
         self.assertEqual(self.window._paths, [])
         self.assertEqual(self.window._edits, {})
         self.assertEqual(self.window._previews, {})
-        self.assertTrue(self.window.editor.isReadOnly())
-        self.assertFalse(self.window.reset_edit_btn.isEnabled())
+        self.assertFalse(self.window.editor_window.isVisible())
+        self.assertFalse(self.editor_window().reset_btn.isEnabled())
+
+    def test_editor_disabled_for_duplicate_multi_selection_and_missing(self) -> None:
+        txt = self.write("Report.txt", "plain")
+        md = self.write("Report.md", "# Report\n")
+        vanish = self.write("vanish.txt", "still here")
+        self.window._on_files_dropped([str(txt), str(md), str(vanish)])
+
+        # Skipped duplicate cannot be opened; the kept winner can.
+        self.select_row(self.row_index("Report.txt"))
+        self.assertFalse(self.window.edit_btn.isEnabled())
+        self.open_editor("Report.md")
+        win = self.editor_window()
+        self.assertTrue(win.isVisible())
+        self.assertEqual(win.file_label.text(), "Report.md")
+
+        self.select_row(self.row_index("Report.txt"))
+        self.assertTrue(win.isVisible())
+        self.assertTrue(win.editor.isReadOnly())
+        self.assertEqual(win.editor.toPlainText(), "")
+        info = win.info_label.text()
+        self.assertIn("duplicate", info.lower())
+        self.assertIn("Report.md", info)
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertFalse(win.suggest_btn.isEnabled())
+        self.assertFalse(self.window.edit_btn.isEnabled())
+
+        # Multi-selection shows a read-only message in the open editor window.
+        self.select_row(self.row_index("Report.md"))
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        self.window.table.selectionModel().select(
+            self.window.table.model().index(self.row_index("Report.txt"), 0), flags
+        )
+        self.app.processEvents()
+        self.assertEqual(len(self.window._selected_keys()), 2)
+        self.assertTrue(win.editor.isReadOnly())
+        self.assertIn("single file", win.info_label.text().lower())
+        self.assertEqual(win.file_label.text(), "2 files selected")
+        self.assertFalse(win.suggest_btn.isEnabled())
+        self.assertFalse(win.reset_btn.isEnabled())
+
+        # A file that disappears after being opened shows a missing-file notice.
+        self.open_editor("vanish.txt")
+        self.assertFalse(win.editor.isReadOnly())
+        self.assertEqual(win.editor.toPlainText(), "still here\n")
+        vanish.unlink()
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertTrue(win.isVisible())
+        self.assertTrue(win.editor.isReadOnly())
+        self.assertEqual(win.editor.toPlainText(), "")
+        self.assertIn("no longer available", win.info_label.text())
+        self.assertEqual(win.file_label.text(), "vanish.txt")
+        self.assertFalse(win.suggest_btn.isEnabled())
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertFalse(self.window.edit_btn.isEnabled())
+
+    def test_editor_preview_error_for_corrupt_docx(self) -> None:
+        bad = self.write("broken.docx", "not a zip file")
+        self.window._on_files_dropped([str(bad)])
+        self.select_row(0)
+        self.assertTrue(self.window.edit_btn.isEnabled())
+        self.open_selected_editor()
+        win = self.editor_window()
+
+        self.assertTrue(win.editor.isReadOnly())
+        self.assertEqual(win.editor.toPlainText(), "")
+        self.assertIn("Cannot preview:", win.info_label.text())
+        self.assertEqual(win.file_label.text(), "broken.docx")
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertFalse(win.suggest_btn.isEnabled())
+
+        # Conversion is still attempted and reported as a failed row.
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (0, 1))
+        self.assertTrue(self.row_for("broken.docx")[2].startswith("Failed —"))
+
+    def test_preview_regenerates_when_source_changes_on_disk(self) -> None:
+        source = self.write("live.md", "# v1\n")
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("live.md")
+        win = self.editor_window()
+        self.assertEqual(win.editor.toPlainText(), "# v1\n")
+
+        source.write_text("# version 2\n", encoding="utf-8")
+        self.window._refresh_editor_view()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# version 2\n")
+
+        # Once the file has local edits, an on-disk change does not overwrite them.
+        win.editor.setPlainText("# local edit\n")
+        self.app.processEvents()
+        source.write_text("# version 3\n", encoding="utf-8")
+        self.window._refresh_editor_view()
+        self.app.processEvents()
+        self.assertEqual(win.editor.toPlainText(), "# local edit\n")
+        self.assertEqual(self.row_for("live.md")[2], "Edited — save as MD")
+
+    def test_editor_locked_while_conversion_is_running(self) -> None:
+        source = self.write("a.txt", "alpha")
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("a.txt")
+        win = self.editor_window()
+        win.editor.setPlainText("# Edited alpha\n")
+        self.app.processEvents()
+        self.assertTrue(win.reset_btn.isEnabled())
+
+        # Simulate a running worker so the paused state can be inspected deterministically.
+        self.window._worker = mock.Mock()
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertTrue(win.editor.isReadOnly())
+        self.assertFalse(win.suggest_btn.isEnabled())
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertFalse(self.window.edit_btn.isEnabled())
+        self.assertIn("Conversion in progress — editing is paused.", win.info_label.text())
+
+        self.window._worker = None
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertFalse(win.editor.isReadOnly())
+        self.assertTrue(win.suggest_btn.isEnabled())
+        self.assertTrue(win.reset_btn.isEnabled())
+        self.assertTrue(self.window.edit_btn.isEnabled())
+        self.assertIn("Edited — Convert will save your changes as Markdown.", win.info_label.text())
+
+    def test_double_click_editable_row_opens_editor_and_duplicate_does_not(self) -> None:
+        good = self.write("good.txt", "hello")
+        dup_txt = self.write("Report.txt", "plain")
+        dup_md = self.write("Report.md", "# Report\n")
+        self.window._on_files_dropped([str(good), str(dup_txt), str(dup_md)])
+
+        # No selection beforehand: double-clicking the editable row opens the editor.
+        self.window._on_row_double_clicked(
+            self.window.table.item(self.row_index("good.txt"), 0)
+        )
+        self.app.processEvents()
+        self.assertTrue(self.window.editor_window.isVisible())
+        self.assertEqual(self.editor_window().file_label.text(), "good.txt")
+        self.editor_window().close_btn.click()
+        self.app.processEvents()
+        self.assertFalse(self.window.editor_window.isVisible())
+
+        # Double-clicking a skipped duplicate does nothing.
+        self.window._on_row_double_clicked(
+            self.window.table.item(self.row_index("Report.txt"), 0)
+        )
+        self.app.processEvents()
+        self.assertFalse(self.window.editor_window.isVisible())
+
+    def test_double_click_done_row_opens_output(self) -> None:
+        source = self.write("done.txt", "hello")
+        self.window._on_files_dropped([str(source)])
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        output = self.root / "done.md"
+        self.assertEqual(self.row_for("done.txt")[2], "Done → done.md")
+
+        with mock.patch("converter.ui.QDesktopServices.openUrl") as open_url:
+            self.window._on_row_double_clicked(self.window.table.item(0, 0))
+            self.app.processEvents()
+            open_url.assert_called_once_with(QUrl.fromLocalFile(str(output)))
+        self.assertFalse(self.window.editor_window.isVisible())
+
+    def test_successful_conversion_clears_suggestion_notice(self) -> None:
+        source = self.write("plan.txt", "PROJECT PLAN\n\nGoals\n\n* one\n")
+        self.window._on_files_dropped([str(source)])
+        self.open_editor("plan.txt")
+        win = self.editor_window()
+        key = self.window._selected_keys()[0]
+        self.assertIn("Structure suggested:", win.info_label.text())
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        output = self.root / "plan.md"
+        self.assertEqual(output.read_text(encoding="utf-8"), "# PROJECT PLAN\n\n## Goals\n\n- one\n")
+        self.assertEqual(self.row_for("plan.txt")[2], "Done → plan.md")
+        self.assertNotIn(key, self.window._edits)
+        self.assertNotIn(key, self.window._suggestion_meta)
+        self.assertFalse(win.reset_btn.isEnabled())
+        self.assertIn("Editable Markdown", win.info_label.text())
+        self.assertNotIn("Structure suggested:", win.info_label.text())
 
     def test_confirm_discard_dialog_maps_buttons(self) -> None:
         source = self.write("a.txt", "a")
@@ -848,6 +1255,7 @@ class EditorUiTests(UiTestBase):
             confirm.assert_not_called()
         self.assertEqual(self.window._edits, {})
         self.assertFalse(self.window.isVisible())
+        self.assertFalse(self.window.editor_window.isVisible())
 
     def test_close_with_unsaved_edits_requires_confirmation(self) -> None:
         source = self.write("a.txt", "a")
@@ -860,12 +1268,14 @@ class EditorUiTests(UiTestBase):
             self.app.processEvents()
             confirm.assert_called_once_with("close the app", 1)
         self.assertTrue(self.window.isVisible())
+        self.assertTrue(self.window.editor_window.isVisible())
         self.assertIn(self.window._selected_keys()[0], self.window._edits)
 
         with mock.patch.object(self.window, "_confirm_discard", return_value=True):
             self.window.close()
             self.app.processEvents()
         self.assertFalse(self.window.isVisible())
+        self.assertFalse(self.window.editor_window.isVisible())
 
 
 if __name__ == "__main__":

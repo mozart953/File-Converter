@@ -79,25 +79,40 @@ QFrame#card {{
     border: 1px solid {BORDER};
     border-radius: 14px;
 }}
+QWidget#editorWindow {{
+    background-color: {BG};
+}}
 QFrame#editorPanel {{
     background-color: #F8FAFC;
     border: 1px solid #E8ECF3;
     border-radius: 12px;
 }}
 QLabel#editorTitle {{
-    font-size: 10.5pt;
+    font-size: 15pt;
     font-weight: 700;
     color: #172033;
 }}
 QLabel#editorFile {{
-    font-size: 9pt;
+    font-size: 10.5pt;
     font-weight: 600;
-    color: {MUTED};
-    padding-left: 2px;
+    color: #334155;
+    padding-left: 0px;
+}}
+QLabel#editorPath {{
+    font-size: 8.5pt;
+    color: {FAINT};
+}}
+QLabel#editorTarget {{
+    background-color: {ACCENT_SOFT};
+    color: #3730A3;
+    border-radius: 10px;
+    padding: 5px 12px;
+    font-size: 8.5pt;
+    font-weight: 600;
 }}
 QLabel#editorInfo {{
     color: {MUTED};
-    font-size: 8.5pt;
+    font-size: 9pt;
     padding: 2px 2px 0 2px;
 }}
 QLabel#editorInfo[tone="warning"] {{
@@ -111,8 +126,9 @@ QLabel#editorInfo[tone="error"] {{
 QPlainTextEdit#markdownEditor {{
     background-color: #FFFFFF;
     border: 1px solid #E2E8F0;
-    border-radius: 9px;
-    padding: 8px 10px;
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 11pt;
     color: #1E293B;
     selection-background-color: #DBEAFE;
     selection-color: {TEXT};
