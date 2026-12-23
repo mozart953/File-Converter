@@ -1,0 +1,13 @@
+# Virtual environment and build outputs
+myenv/
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.spec.bak
+
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

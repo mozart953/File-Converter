@@ -1,0 +1,418 @@
+"""Tests for the conversion core (no Qt required)."""
+
+from __future__ import annotations
+
+import base64
+import tempfile
+import unittest
+from pathlib import Path
+
+from docx import Document
+from docx.oxml.ns import qn
+
+from converter.core import (
+    ConversionError,
+    ItemStatus,
+    TargetFormat,
+    build_plan,
+    convert_file,
+    format_for_path,
+    unique_output_path,
+)
+from converter.text_conversion import md_to_text, read_text_file
+
+# 1x1 transparent PNG
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+    "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+class TempDirTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write(self, name: str, content: str = "", encoding: str = "utf-8") -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode(encoding))
+        return path
+
+
+class PlanTests(TempDirTestCase):
+    def test_format_detection(self) -> None:
+        self.assertEqual(format_for_path("a.TXT"), "txt")
+        self.assertEqual(format_for_path("a.md"), "md")
+        self.assertEqual(format_for_path("a.markdown"), "md")
+        self.assertEqual(format_for_path("a.DOCX"), "docx")
+        self.assertIsNone(format_for_path("a.pdf"))
+        self.assertIsNone(format_for_path("a.doc"))
+
+    def test_duplicate_name_priority_docx_md_txt(self) -> None:
+        txt = self.write("notes.txt", "plain")
+        md = self.write("notes.md", "# markdown")
+        docx = self.write("notes.docx")
+        Document().save(str(docx))
+
+        for order in ([txt, md, docx], [docx, txt, md], [md, txt, docx]):
+            plan = build_plan(order, TargetFormat.MD)
+            by_name = {Path(item.path).name: item for item in plan.items}
+            self.assertEqual(by_name["notes.docx"].status, ItemStatus.READY)
+            self.assertEqual(by_name["notes.md"].status, ItemStatus.DUPLICATE)
+            self.assertEqual(by_name["notes.txt"].status, ItemStatus.DUPLICATE)
+            self.assertEqual(Path(by_name["notes.md"].kept_path).name, "notes.docx")
+            self.assertEqual(Path(by_name["notes.txt"].kept_path).name, "notes.docx")
+            self.assertEqual([Path(p.path).name for p in plan.ready], ["notes.docx"])
+
+    def test_duplicate_name_priority_md_beats_txt(self) -> None:
+        txt = self.write("Notes.TXT", "plain")
+        md = self.write("notes.md", "md")
+        plan = build_plan([txt, md], TargetFormat.TXT)
+        statuses = {item.path.name: item.status for item in plan.items}
+        self.assertEqual(statuses["notes.md"], ItemStatus.READY)
+        self.assertEqual(statuses["Notes.TXT"], ItemStatus.DUPLICATE)
+
+    def test_tie_keeps_first_file(self) -> None:
+        first = self.write("a/report.docx")
+        second = self.write("b/report.docx")
+        Document().save(str(first))
+        Document().save(str(second))
+        plan = build_plan([second, first], TargetFormat.MD)
+        self.assertEqual(plan.items[0].status, ItemStatus.READY)
+        self.assertEqual(plan.items[1].status, ItemStatus.DUPLICATE)
+        self.assertEqual(plan.items[1].kept_path, second)
+
+    def test_survivor_already_in_target_is_up_to_date(self) -> None:
+        txt = self.write("notes.txt", "plain")
+        md = self.write("notes.md", "# hi")
+        plan = build_plan([txt, md], TargetFormat.MD)
+        by_name = {item.path.name: item for item in plan.items}
+        self.assertEqual(by_name["notes.md"].status, ItemStatus.UP_TO_DATE)
+        self.assertEqual(by_name["notes.txt"].status, ItemStatus.DUPLICATE)
+        self.assertEqual(plan.ready, [])
+
+    def test_unsupported_and_missing(self) -> None:
+        pdf = self.write("file.pdf", "x")
+        missing = self.root / "nope.txt"
+        plan = build_plan([pdf, missing], TargetFormat.MD)
+        self.assertEqual(plan.items[0].status, ItemStatus.UNSUPPORTED)
+        self.assertEqual(plan.items[1].status, ItemStatus.MISSING)
+        self.assertEqual(plan.ready, [])
+
+    def test_exact_duplicate_paths_are_ignored(self) -> None:
+        txt = self.write("a.txt", "hello")
+        plan = build_plan([txt, txt], TargetFormat.MD)
+        self.assertEqual(len(plan.items), 1)
+        self.assertEqual(plan.items[0].status, ItemStatus.READY)
+
+
+class OutputNamingTests(TempDirTestCase):
+    def test_unique_output_path_increments(self) -> None:
+        source = self.write("notes.txt", "hello")
+        out, renamed = unique_output_path(source, TargetFormat.MD)
+        self.assertEqual(out.name, "notes.md")
+        self.assertFalse(renamed)
+
+        out.write_text("existing", encoding="utf-8")
+        out2, renamed2 = unique_output_path(source, TargetFormat.MD)
+        self.assertEqual(out2.name, "notes (1).md")
+        self.assertTrue(renamed2)
+
+        out2.write_text("existing", encoding="utf-8")
+        out3, renamed3 = unique_output_path(source, TargetFormat.MD)
+        self.assertEqual(out3.name, "notes (2).md")
+        self.assertTrue(renamed3)
+
+
+class TextConversionTests(TempDirTestCase):
+    def test_txt_to_md_and_auto_rename(self) -> None:
+        source = self.write("notes.txt", "Hello\r\nWorld\r\n")
+        result = convert_file(source, "md")
+        self.assertEqual(result.output.name, "notes.md")
+        self.assertFalse(result.renamed)
+        self.assertEqual(result.output.read_text(encoding="utf-8"), "Hello\nWorld\n")
+
+        again = convert_file(source, "md")
+        self.assertEqual(again.output.name, "notes (1).md")
+        self.assertTrue(again.renamed)
+        self.assertEqual(result.output.read_text(encoding="utf-8"), "Hello\nWorld\n")
+
+    def test_cp1252_txt_is_decoded(self) -> None:
+        source = self.write("cafe.txt", "Café — 5 €", encoding="cp1252")
+        result = convert_file(source, "md")
+        self.assertIn("Café — 5 €", result.output.read_text(encoding="utf-8"))
+
+    def test_md_to_txt_removes_markdown_syntax(self) -> None:
+        source = self.write(
+            "guide.md",
+            "# Title\n\n"
+            "A **bold** and *italic* word with ~~old~~ text and `code`.\n\n"
+            "A [link](https://example.com) and an ![image](pic.png).\n\n"
+            "- one\n  - nested\n- two\n\n"
+            "3. third\n4. fourth\n\n"
+            "> quoted line\n\n"
+            "```python\nprint('hi')\n```\n\n"
+            "| Name | Value |\n| --- | --- |\n| A | 1 |\n| B | 2 |\n\n"
+            "---\n",
+        )
+        result = convert_file(source, TargetFormat.TXT)
+        self.assertEqual(result.output.name, "guide.txt")
+        text = result.output.read_text(encoding="utf-8")
+        self.assertIn("Title", text)
+        self.assertIn("A bold and italic word with old text and code.", text)
+        self.assertIn("A link (https://example.com) and an [Image: image].", text)
+        self.assertIn("- one\n    - nested\n- two", text)
+        self.assertIn("3. third\n4. fourth", text)
+        self.assertIn("    quoted line", text)
+        self.assertIn("print('hi')", text)
+        self.assertIn("Name  Value", text)
+        self.assertIn("----  -----", text)
+        self.assertIn("A     1", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("```", text)
+        self.assertNotIn("](", text)
+
+    def test_md_to_text_empty_and_plain(self) -> None:
+        self.assertEqual(md_to_text(""), "")
+        self.assertEqual(md_to_text("just words"), "just words\n")
+        self.assertEqual(md_to_text("first<br>second"), "first\nsecond\n")
+
+
+class DocxConversionTests(TempDirTestCase):
+    def test_txt_to_docx_to_txt(self) -> None:
+        source = self.write("meeting.txt", "First line\nsecond line\n\nSecond paragraph\n")
+        docx_result = convert_file(source, TargetFormat.DOCX)
+        self.assertEqual(docx_result.output.name, "meeting.docx")
+        doc = Document(str(docx_result.output))
+        texts = [p.text for p in doc.paragraphs]
+        self.assertEqual(texts, ["First line\nsecond line", "Second paragraph"])
+
+        txt_result = convert_file(docx_result.output, TargetFormat.TXT)
+        # Original meeting.txt still exists, so the output is auto-renamed.
+        self.assertEqual(txt_result.output.name, "meeting (1).txt")
+        self.assertTrue(txt_result.renamed)
+        self.assertIn("First line\nsecond line", txt_result.output.read_text(encoding="utf-8"))
+        self.assertIn("Second paragraph", txt_result.output.read_text(encoding="utf-8"))
+
+    def test_md_to_docx_structure(self) -> None:
+        markdown = (
+            "# Title\n\n"
+            "A paragraph with **bold**, *italic*, ***both***, ~~strike~~ and `code`.\n\n"
+            "A [link](https://example.com) here.\n\n"
+            "- bullet one\n  - nested bullet\n- bullet two\n\n"
+            "3. third\n4. fourth\n\n"
+            "Separator paragraph.\n\n"
+            "1. restart\n\n"
+            "> A quote\n\n"
+            "```\ncode line 1\ncode line 2\n```\n\n"
+            "---\n\n"
+            "| Name | Value |\n| :--- | ---: |\n| A | **1** |\n| B | 2 |\n"
+        )
+        source = self.write("rich.md", markdown)
+        result = convert_file(source, TargetFormat.DOCX)
+        doc = Document(str(result.output))
+
+        styles = [(p.style.name, p.text) for p in doc.paragraphs if p.text.strip()]
+        self.assertIn(("Heading 1", "Title"), styles)
+        self.assertIn(("List Bullet", "bullet one"), styles)
+        self.assertIn(("List Bullet 2", "nested bullet"), styles)
+        # Ordered lists use real Word numbering with separate numIds so the
+        # first list keeps its start=3 and the second restarts at 1.
+        ordered_paras = [p for p in doc.paragraphs if p.text in ("third", "fourth", "restart")]
+        self.assertEqual([p.text for p in ordered_paras], ["third", "fourth", "restart"])
+        self.assertTrue(all(p.style.name.startswith("List Number") for p in ordered_paras))
+        num_ids = [p._p.pPr.numPr.numId.val for p in ordered_paras]
+        self.assertEqual(num_ids[0], num_ids[1])
+        self.assertNotEqual(num_ids[1], num_ids[2])
+        numbering = doc.part.numbering_part.element
+        first_list_num = None
+        for el in numbering.findall(qn("w:num")):
+            if el.get(qn("w:numId")) == str(num_ids[0]):
+                first_list_num = el
+        self.assertIsNotNone(first_list_num)
+        override = first_list_num.find(qn("w:lvlOverride"))
+        self.assertIsNotNone(override)
+        self.assertEqual(override.find(qn("w:startOverride")).get(qn("w:val")), "3")
+        self.assertTrue(any(p.style.name == "Quote" for p in doc.paragraphs if p.text == "A quote"))
+
+        # Hyperlink exists in XML and resolves to the URL
+        links = doc.element.body.findall(".//" + "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}hyperlink")
+        self.assertEqual(len(links), 1)
+        rid = links[0].get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+        self.assertEqual(doc.part.rels[rid].target_ref, "https://example.com")
+
+        # Inline formatting present
+        runs = [r for p in doc.paragraphs for r in p.runs]
+        bold_texts = [r.text for r in runs if r.bold]
+        self.assertIn("bold", bold_texts)
+        self.assertIn("both", bold_texts)
+        italic_texts = [r.text for r in runs if r.italic]
+        self.assertIn("italic", italic_texts)
+        strike_texts = [r.text for r in runs if r.font.strike]
+        self.assertIn("strike", strike_texts)
+        def is_code_run(run) -> bool:
+            return run.font.name == "Consolas" or run.style.name == "Code Char"
+
+        code_texts = [r.text for r in runs if is_code_run(r)]
+        self.assertIn("code", code_texts)
+        self.assertIn("code line 1", code_texts)
+        # Code block paragraphs use the "Code Block" paragraph style.
+        self.assertTrue(any(p.style.name == "Code Block" for p in doc.paragraphs))
+
+        # Table built with shaded bold header
+        self.assertEqual(len(doc.tables), 1)
+        table = doc.tables[0]
+        self.assertEqual([c.text for c in table.rows[0].cells], ["Name", "Value"])
+        self.assertEqual([c.text for c in table.rows[1].cells], ["A", "1"])
+        self.assertTrue(all(r.bold for r in table.rows[0].cells[0].paragraphs[0].runs))
+
+    def test_md_to_docx_to_md_roundtrip(self) -> None:
+        markdown = (
+            "# Heading One\n\n"
+            "## Heading Two\n\n"
+            "Paragraph with **bold**, *italic* and `inline code` plus a "
+            "[link](https://example.com).\n\n"
+            "- item a\n- item b\n  - nested item\n\n"
+            "1. first\n2. second\n\n"
+            "> quoted text\n\n"
+            "```\ncode line 1\ncode line 2\n```\n\n"
+            "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n"
+        )
+        source = self.write("doc.md", markdown)
+        docx = convert_file(source, TargetFormat.DOCX).output
+        back = convert_file(docx, TargetFormat.MD)
+        # doc.md still exists, so nothing is overwritten.
+        self.assertEqual(back.output.name, "doc (1).md")
+        self.assertTrue(back.renamed)
+        text = back.output.read_text(encoding="utf-8")
+
+        self.assertIn("# Heading One", text)
+        self.assertIn("## Heading Two", text)
+        self.assertIn("**bold**", text)
+        self.assertIn("*italic*", text)
+        self.assertIn("`inline code`", text)
+        self.assertIn("[link](https://example.com)", text)
+        self.assertIn("- item a", text)
+        self.assertIn("- item b", text)
+        self.assertIn("    - nested item", text)
+        self.assertIn("1. first", text)
+        self.assertIn("2. second", text)
+        self.assertIn("> quoted text", text)
+        self.assertIn("```\ncode line 1\ncode line 2\n```", text)
+        self.assertIn("| Col A | Col B |", text)
+        self.assertIn("| --- | --- |", text)
+        self.assertIn("| 1 | 2 |", text)
+        self.assertIn("| 3 | 4 |", text)
+
+    def test_docx_rich_reader(self) -> None:
+        doc = Document()
+        doc.add_heading("My Title", level=1)
+        doc.add_heading("Sub", level=2)
+        p = doc.add_paragraph("Plain ")
+        p.add_run("bold").bold = True
+        p.add_run(" and ")
+        p.add_run("italic").italic = True
+        p = doc.add_paragraph("Bullet item", style="List Bullet")
+        doc.add_paragraph("Nested bullet", style="List Bullet 2")
+        doc.add_paragraph("Numbered one", style="List Number")
+        doc.add_paragraph("Numbered two", style="List Number")
+        doc.add_paragraph("A quoted sentence", style="Quote")
+        table = doc.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "H1"
+        table.cell(0, 1).text = "H2"
+        table.cell(1, 0).text = "a|b"
+        table.cell(1, 1).text = "line1\nline2"
+        doc.add_paragraph("Uses snake_case and *stars* literally.")
+
+        source = self.root / "rich.docx"
+        doc.save(str(source))
+        result = convert_file(source, TargetFormat.MD)
+        text = result.output.read_text(encoding="utf-8")
+
+        self.assertIn("# My Title", text)
+        self.assertIn("## Sub", text)
+        self.assertIn("Plain **bold** and *italic*", text)
+        self.assertIn("- Bullet item", text)
+        self.assertIn("    - Nested bullet", text)
+        self.assertIn("\n\n1. Numbered one", text)
+        self.assertIn("2. Numbered two", text)
+        self.assertIn("> A quoted sentence", text)
+        self.assertIn("| H1 | H2 |", text)
+        self.assertIn("| a\\|b | line1<br>line2 |", text)
+        self.assertIn("snake_case", text)
+        self.assertIn("\\*stars\\*", text)
+
+    def test_docx_to_txt(self) -> None:
+        doc = Document()
+        doc.add_heading("Title", level=1)
+        doc.add_paragraph("First paragraph.")
+        doc.add_paragraph("Bullet", style="List Bullet")
+        table = doc.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = "A"
+        table.cell(0, 1).text = "B"
+        source = self.root / "source.docx"
+        doc.save(str(source))
+
+        result = convert_file(source, TargetFormat.TXT)
+        self.assertEqual(result.output.name, "source.txt")
+        text = result.output.read_text(encoding="utf-8")
+        self.assertIn("Title", text)
+        self.assertIn("First paragraph.", text)
+        self.assertIn("- Bullet", text)
+        self.assertIn("A  B", text)
+        self.assertNotIn("#", text)
+
+    def test_docx_image_extraction_and_reembedding(self) -> None:
+        png = self.root / "pic.png"
+        png.write_bytes(TINY_PNG)
+        doc = Document()
+        p = doc.add_paragraph("Before image")
+        p.add_run().add_picture(str(png))
+        doc.save(str(self.root / "with-image.docx"))
+
+        md = convert_file(self.root / "with-image.docx", TargetFormat.MD)
+        assets = self.root / "with-image_files"
+        self.assertTrue((assets / "image1.png").is_file())
+        md_text = md.output.read_text(encoding="utf-8")
+        self.assertIn("![", md_text)
+        self.assertIn("with-image_files/image1.png", md_text)
+
+        back = convert_file(md.output, TargetFormat.DOCX)
+        back_doc = Document(str(back.output))
+        self.assertEqual(len(back_doc.inline_shapes), 1)
+
+    def test_md_image_missing_and_remote_warn(self) -> None:
+        source = self.write("img.md", "![local](missing.png)\n\n![remote](https://example.com/x.png)\n")
+        result = convert_file(source, TargetFormat.DOCX)
+        doc = Document(str(result.output))
+        full = "\n".join(p.text for p in doc.paragraphs)
+        self.assertIn("[Image: local]", full)
+        self.assertIn("[Image: remote]", full)
+        self.assertGreaterEqual(len(result.warnings), 2)
+
+    def test_invalid_docx_raises_conversion_error(self) -> None:
+        bad = self.write("broken.docx", "this is not a zip file")
+        with self.assertRaises(ConversionError):
+            convert_file(bad, TargetFormat.MD)
+        # No partial output file left behind
+        self.assertFalse((self.root / "broken.md").exists())
+
+    def test_already_in_target_raises(self) -> None:
+        source = self.write("a.md", "# A")
+        with self.assertRaises(ConversionError):
+            convert_file(source, TargetFormat.MD)
+
+    def test_empty_markdown_to_docx_and_back(self) -> None:
+        source = self.write("empty.md", "")
+        docx_result = convert_file(source, TargetFormat.DOCX)
+        self.assertTrue(docx_result.output.is_file())
+        back = convert_file(docx_result.output, TargetFormat.MD)
+        self.assertEqual(back.output.read_text(encoding="utf-8"), "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
