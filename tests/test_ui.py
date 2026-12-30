@@ -15,16 +15,19 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QMimeData,
     QPointF,
+    QRect,
     QSettings,
     QTimer,
     Qt,
     QUrl,
 )
-from PySide6.QtGui import QDropEvent, QTextCursor
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtGui import QColor, QDropEvent, QTextCursor
+from PySide6.QtWidgets import QApplication, QFrame, QMessageBox, QScrollArea
 
+from converter import theme
 from converter.core import TargetFormat
 from converter.structure import STYLE_SPECS
+from converter.theme import STYLESHEET
 from converter.ui import DropZone, MainWindow
 
 
@@ -70,10 +73,10 @@ class UiTestBase(unittest.TestCase):
         for row in range(table.rowCount()):
             result.append(
                 (
-                    table.item(row, 0).text(),
                     table.item(row, 1).text(),
                     table.item(row, 2).text(),
                     table.item(row, 3).text(),
+                    table.item(row, 4).text(),
                 )
             )
         return result
@@ -397,7 +400,7 @@ class UiTestCase(UiTestBase):
         self.assertIn("Converted 1 of 2 files — 1 failed.", self.window.status_label.text())
         self.assertTrue(self.window.open_folder_btn.isEnabled())
         self.assertTrue(self.window.convert_btn.isEnabled())  # retrying creates (1) copies
-        self.assertEqual(self.window.table.item(1, 1).text(), "DOCX")
+        self.assertEqual(self.window.table.item(1, 2).text(), "DOCX")
 
     def test_worker_rejects_already_target_file(self) -> None:
         # Defensive: if a file slips past planning, the worker reports a failed row.
@@ -446,6 +449,222 @@ class UiTestCase(UiTestBase):
 
         self.assertTrue((self.root / "short.md").is_file())
         self.assertEqual(self.row_for("short.txt")[2], "Done → short.md")
+
+
+class QueueDuplicatesUiTests(UiTestBase):
+    def _toggle_queue(self) -> None:
+        self.window.queue_duplicates_check.click()
+        self.app.processEvents()
+
+    def _make_docx(self, relative: str, heading: str = "Docx") -> Path:
+        from docx import Document
+
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        document = Document()
+        document.add_heading(heading, level=1)
+        document.add_paragraph("From Word.")
+        document.save(str(path))
+        return path
+
+    def _setting_text(self) -> str:
+        value = self.window._settings.value("queue_duplicates")
+        return str(value).strip().lower()
+
+    def test_checkbox_default_off_and_toggle_queues_repeated_names(self) -> None:
+        txt = self.write("Report.txt", "plain report")
+        md = self.write("Report.md", "# Report\n")
+        docx = self._make_docx("Report.docx", "Report")
+        self.window._on_files_dropped([str(txt), str(md), str(docx)])
+
+        check = self.window.queue_duplicates_check
+        self.assertFalse(check.isChecked())
+        self.assertFalse(self.window._queue_duplicates)
+        self.assertIn(
+            "Skipped — duplicate name (kept Report.docx)", self.row_for("Report.txt")[2]
+        )
+        self.assertIn(
+            "Skipped — duplicate name (kept Report.docx)", self.row_for("Report.md")[2]
+        )
+        self.assertIn("2 duplicates skipped", self.window.count_label.text())
+        self.select_row(self.row_index("Report.txt"))
+        self.assertFalse(self.window.edit_btn.isEnabled())
+
+        self._toggle_queue()
+        self.assertTrue(check.isChecked())
+        self.assertTrue(self.window._queue_duplicates)
+        self.assertEqual(self.row_for("Report.txt")[2], "Ready — convert to MD")
+        self.assertEqual(self.row_for("Report.md")[2], "Already Markdown — kept as is")
+        self.assertEqual(self.row_for("Report.docx")[2], "Ready — convert to MD")
+        self.assertIn("3 files", self.window.count_label.text())
+        self.assertIn("2 ready", self.window.count_label.text())
+        self.assertNotIn("duplicate", self.window.count_label.text().lower())
+        self.assertIn(
+            "Ready to convert 2 files to Markdown.", self.window.status_label.text()
+        )
+        self.assertTrue(self.window.edit_btn.isEnabled())
+        self.open_selected_editor()
+        self.assertEqual(self.editor().toPlainText(), "plain report\n")
+        self.assertTrue(self.search_log("Repeated names enabled"))
+        self.assertIn(self._setting_text(), ("true", "1"))
+
+        # Toggling off restores the one-per-name behaviour.
+        self._toggle_queue()
+        self.assertFalse(check.isChecked())
+        self.assertFalse(self.window._queue_duplicates)
+        self.assertIn(
+            "Skipped — duplicate name (kept Report.docx)", self.row_for("Report.txt")[2]
+        )
+        self.assertEqual(self.row_for("Report.md")[2], "Skipped — duplicate name (kept Report.docx)")
+        self.assertTrue(self.search_log("Repeated names disabled"))
+        self.assertIn(self._setting_text(), ("false", "0", ""))
+
+    def test_checkbox_choice_is_remembered_across_windows(self) -> None:
+        self._toggle_queue()
+        restored = MainWindow(settings=self._new_settings())
+        try:
+            self.assertTrue(restored._queue_duplicates)
+            self.assertTrue(restored.queue_duplicates_check.isChecked())
+            restored.queue_duplicates_check.click()
+            self.app.processEvents()
+            self.assertFalse(restored._queue_duplicates)
+        finally:
+            restored._edits.clear()
+            restored.editor_window.hide()
+            restored.close()
+
+        again = MainWindow(settings=self._new_settings())
+        try:
+            self.assertFalse(again._queue_duplicates)
+            self.assertFalse(again.queue_duplicates_check.isChecked())
+        finally:
+            again.close()
+
+        # String values written by older/INI settings are parsed too.
+        settings = self._new_settings()
+        settings.setValue("queue_duplicates", "true")
+        settings.sync()
+        string_true = MainWindow(settings=settings)
+        try:
+            self.assertTrue(string_true._queue_duplicates)
+            self.assertTrue(string_true.queue_duplicates_check.isChecked())
+        finally:
+            string_true.close()
+
+        settings.setValue("queue_duplicates", "false")
+        settings.sync()
+        string_false = MainWindow(settings=settings)
+        try:
+            self.assertFalse(string_false._queue_duplicates)
+            self.assertFalse(string_false.queue_duplicates_check.isChecked())
+        finally:
+            string_false.close()
+        self.app.processEvents()
+
+    def test_queue_duplicates_conversion_auto_numbers_in_priority_order(self) -> None:
+        shared = self.root / "shared"
+        txt = self.write("shared/Report.txt", "text version")
+        md = self.write("other/Report.md", "# already markdown\n")
+        docx = self._make_docx("shared/Report.docx", "Word Version")
+        self.window._on_files_dropped([str(txt), str(md), str(docx)])
+        self._toggle_queue()
+
+        ok, failed = self.convert_and_wait()
+
+        self.assertEqual((ok, failed), (2, 0))
+        self.assertEqual(
+            (shared / "Report.md").read_text(encoding="utf-8").count("Word Version"), 1
+        )
+        self.assertIn("Word Version", (shared / "Report.md").read_text(encoding="utf-8"))
+        self.assertEqual(
+            (shared / "Report (1).md").read_text(encoding="utf-8"), "text version\n"
+        )
+        self.assertEqual(
+            (self.root / "other" / "Report.md").read_text(encoding="utf-8"),
+            "# already markdown\n",
+        )
+        self.assertEqual(self.row_for("Report.docx")[2], "Done → Report.md")
+        self.assertEqual(self.row_for("Report.txt")[2], "Done → Report (1).md")
+        self.assertEqual(self.row_for("Report.md")[2], "Already Markdown — kept as is")
+        log = self.window.log_view.toPlainText()
+        self.assertLess(
+            log.index("Converted Report.docx → Report.md"),
+            log.index("Converted Report.txt → Report (1).md"),
+        )
+
+    def test_queue_duplicates_into_output_folder_auto_numbers(self) -> None:
+        out = self.root / "out"
+        out.mkdir()
+        txt = self.write("one/Report.txt", "txt body")
+        docx = self._make_docx("two/Report.docx", "Docx Body")
+        self.window._on_files_dropped([str(txt), str(docx)])
+        self.window._set_output_folder(out)
+        self._toggle_queue()
+
+        ok, failed = self.convert_and_wait()
+
+        self.assertEqual((ok, failed), (2, 0))
+        self.assertIn("Docx Body", (out / "Report.md").read_text(encoding="utf-8"))
+        self.assertEqual((out / "Report (1).md").read_text(encoding="utf-8"), "txt body\n")
+        self.assertEqual(self.row_for("Report.docx")[2], "Done → Report.md")
+        self.assertEqual(self.row_for("Report.txt")[2], "Done → Report (1).md")
+
+    def test_toggling_off_preserves_edits_for_queued_duplicate(self) -> None:
+        txt = self.write("Report.txt", "plain")
+        md = self.write("Report.md", "# Original\n")
+        self.window._on_files_dropped([str(txt), str(md)])
+        self._toggle_queue()
+        self.open_editor("Report.txt")
+        self.editor().setPlainText("# Custom report\n")
+        self.app.processEvents()
+        key = self.window._selected_keys()[0]
+        self.assertEqual(self.row_for("Report.txt")[2], "Edited — save as MD")
+        self.assertIn(key, self.window._edits)
+
+        self._toggle_queue()
+        self.assertEqual(
+            self.row_for("Report.txt")[2], "Skipped — duplicate name (kept Report.md)"
+        )
+        self.assertIn(key, self.window._edits)
+        self.assertNotIn("edited", self.window.count_label.text().lower())
+        self.assertTrue(self.window.editor_window.isVisible())
+        self.assertTrue(self.editor().isReadOnly())
+        self.assertIn("duplicate", self.editor_window().info_label.text().lower())
+
+        self._toggle_queue()
+        self.assertEqual(self.row_for("Report.txt")[2], "Edited — save as MD")
+        self.assertFalse(self.editor().isReadOnly())
+        self.assertEqual(self.editor().toPlainText(), "# Custom report\n")
+        self.assertIn(key, self.window._edits)
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        self.assertEqual(self.row_for("Report.txt")[2], "Done → Report (1).md")
+        self.assertEqual(
+            (self.root / "Report (1).md").read_text(encoding="utf-8"), "# Custom report\n"
+        )
+
+    def test_checkbox_disabled_while_conversion_is_running(self) -> None:
+        source = self.write("a.txt", "alpha")
+        self.window._on_files_dropped([str(source)])
+        self.assertTrue(self.window.queue_duplicates_check.isEnabled())
+
+        self.window._worker = mock.Mock()
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertFalse(self.window.queue_duplicates_check.isEnabled())
+        self.window.queue_duplicates_check.click()
+        self.app.processEvents()
+        self.assertFalse(self.window._queue_duplicates)
+        self.assertFalse(self.window.queue_duplicates_check.isChecked())
+        self.window._on_queue_duplicates_toggled(True)
+        self.assertFalse(self.window._queue_duplicates)
+        self.assertFalse(self.window.queue_duplicates_check.isChecked())
+
+        self.window._worker = None
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertTrue(self.window.queue_duplicates_check.isEnabled())
 
 
 class OutputFolderUiTests(UiTestBase):
@@ -541,7 +760,7 @@ class OutputFolderUiTests(UiTestBase):
         self.window._on_files_dropped([str(source)])
         self.window._set_output_folder(out)
         self.assertEqual(self.row_for("notes.txt")[2], "Ready — convert to MD")
-        self.assertIn("in the output folder", self.window.table.item(0, 3).toolTip())
+        self.assertIn("in the output folder", self.window.table.item(0, 4).toolTip())
 
         ok, failed = self.convert_and_wait()
         self.assertEqual((ok, failed), (1, 0))
@@ -1187,7 +1406,7 @@ class EditorUiTests(UiTestBase):
 
         # No selection beforehand: double-clicking the editable row opens the editor.
         self.window._on_row_double_clicked(
-            self.window.table.item(self.row_index("good.txt"), 0)
+            self.window.table.item(self.row_index("good.txt"), 1)
         )
         self.app.processEvents()
         self.assertTrue(self.window.editor_window.isVisible())
@@ -1198,7 +1417,7 @@ class EditorUiTests(UiTestBase):
 
         # Double-clicking a skipped duplicate does nothing.
         self.window._on_row_double_clicked(
-            self.window.table.item(self.row_index("Report.txt"), 0)
+            self.window.table.item(self.row_index("Report.txt"), 1)
         )
         self.app.processEvents()
         self.assertFalse(self.window.editor_window.isVisible())
@@ -1212,7 +1431,7 @@ class EditorUiTests(UiTestBase):
         self.assertEqual(self.row_for("done.txt")[2], "Done → done.md")
 
         with mock.patch("converter.ui.QDesktopServices.openUrl") as open_url:
-            self.window._on_row_double_clicked(self.window.table.item(0, 0))
+            self.window._on_row_double_clicked(self.window.table.item(0, 1))
             self.app.processEvents()
             open_url.assert_called_once_with(QUrl.fromLocalFile(str(output)))
         self.assertFalse(self.window.editor_window.isVisible())
@@ -1505,6 +1724,661 @@ class EditorUiTests(UiTestBase):
         self.assertFalse(win.line_list.isEnabled())
         self.assertFalse(any(b.isEnabled() for b in win.style_buttons.values()))
         self.assertEqual(win.style_info.text(), "No lines to style.")
+
+
+class SearchExclusionUiTests(UiTestBase):
+    def visible_names(self) -> list[str]:
+        table = self.window.table
+        return [
+            table.item(row, 1).text()
+            for row in range(table.rowCount())
+            if not table.isRowHidden(row)
+        ]
+
+    def hidden_names(self) -> list[str]:
+        table = self.window.table
+        return [
+            table.item(row, 1).text()
+            for row in range(table.rowCount())
+            if table.isRowHidden(row)
+        ]
+
+    def set_search(self, text: str) -> None:
+        self.window.search_edit.setText(text)
+        self.app.processEvents()
+
+    def include_check(self, name: str):
+        return self.window.table.item(self.row_index(name), 0)
+
+    def set_included(self, name: str, included: bool) -> None:
+        self.include_check(name).setCheckState(
+            Qt.CheckState.Checked if included else Qt.CheckState.Unchecked
+        )
+        self.app.processEvents()
+
+    def select_rows(self, names: list[str]) -> None:
+        table = self.window.table
+        table.clearSelection()
+        selection = table.selectionModel()
+        model = table.model()
+        for name in names:
+            selection.select(
+                model.index(self.row_index(name), 0),
+                QItemSelectionModel.SelectionFlag.Select
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+        self.app.processEvents()
+
+    def test_search_filters_by_name_and_folder_case_insensitive_and_clears(self) -> None:
+        a = self.write("alpha/report.txt", "a")
+        b = self.write("beta/summary.md", "# b")
+        c = self.write("gamma/notes.txt", "c")
+        self.window._on_files_dropped([str(a), str(b), str(c)])
+
+        search = self.window.search_edit
+        self.assertEqual(search.placeholderText(), "Search by file name or folder…")
+        self.assertTrue(search.isClearButtonEnabled())
+        self.assertEqual(self.visible_names(), ["report.txt", "summary.md", "notes.txt"])
+        self.assertEqual(self.hidden_names(), [])
+
+        self.set_search("REPORT")
+        self.assertEqual(self.visible_names(), ["report.txt"])
+        self.assertEqual(self.hidden_names(), ["summary.md", "notes.txt"])
+        self.set_search("BETA")
+        self.assertEqual(self.visible_names(), ["summary.md"])
+        self.set_search("gamma")
+        self.assertEqual(self.visible_names(), ["notes.txt"])
+        self.set_search("  report  ")
+        self.assertEqual(self.visible_names(), ["report.txt"])
+        self.set_search("does-not-exist")
+        self.assertEqual(self.visible_names(), [])
+        self.assertEqual(len(self.hidden_names()), 3)
+
+        # Filtering is view-only: counts, plan and Convert stay untouched.
+        self.assertIn("3 files", self.window.count_label.text())
+        self.assertIn("2 ready", self.window.count_label.text())
+        self.assertTrue(self.window.convert_btn.isEnabled())
+        self.assertTrue(self.window.queue_duplicates_check.isEnabled())
+
+        self.set_search("")
+        self.assertEqual(self.visible_names(), ["report.txt", "summary.md", "notes.txt"])
+        self.assertEqual(self.hidden_names(), [])
+
+    def test_hidden_files_stay_queued_and_still_convert(self) -> None:
+        a = self.write("keep/alpha.txt", "alpha")
+        b = self.write("hide/beta.txt", "beta")
+        self.window._on_files_dropped([str(a), str(b)])
+        self.set_search("alpha")
+        self.assertEqual(self.visible_names(), ["alpha.txt"])
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (2, 0))
+        self.assertEqual(
+            (self.root / "keep" / "alpha.md").read_text(encoding="utf-8"), "alpha\n"
+        )
+        self.assertEqual(
+            (self.root / "hide" / "beta.md").read_text(encoding="utf-8"), "beta\n"
+        )
+        self.assertEqual(self.visible_names(), ["alpha.txt"])
+        self.assertEqual(self.hidden_names(), ["beta.txt"])
+        self.assertEqual(self.row_for("beta.txt")[2], "Done → beta.md")
+
+        self.set_search("")
+        self.assertEqual(self.visible_names(), ["alpha.txt", "beta.txt"])
+        self.assertEqual(self.row_for("beta.txt")[2], "Done → beta.md")
+
+    def test_search_clears_hidden_selection_and_reapplies_to_new_files(self) -> None:
+        a = self.write("docs/alpha.txt", "a")
+        b = self.write("docs/beta.txt", "b")
+        self.window._on_files_dropped([str(a), str(b)])
+        self.select_row(self.row_index("alpha.txt"))
+        self.assertTrue(self.window.edit_btn.isEnabled())
+        self.assertTrue(self.window.skip_selected_btn.isEnabled())
+        self.open_selected_editor()
+        self.assertEqual(self.editor_window().file_label.text(), "alpha.txt")
+
+        self.set_search("beta")
+        self.assertEqual(self.visible_names(), ["beta.txt"])
+        self.assertEqual(self.window._selected_keys(), [])
+        self.assertFalse(self.window.edit_btn.isEnabled())
+        self.assertFalse(self.window.skip_selected_btn.isEnabled())
+        self.assertFalse(self.window.remove_btn.isEnabled())
+        self.assertTrue(self.editor().isReadOnly())
+        self.assertEqual(self.editor_window().file_label.text(), "No file selected")
+        self.window.editor_window.close_btn.click()
+        self.app.processEvents()
+
+        c = self.write("more/gamma.txt", "c")
+        d = self.write("more/beta2.txt", "d")
+        self.window._on_files_dropped([str(c), str(d)])
+        self.assertEqual(self.visible_names(), ["beta.txt", "beta2.txt"])
+        self.assertEqual(self.hidden_names(), ["alpha.txt", "gamma.txt"])
+
+        self.set_search("")
+        self.assertEqual(
+            self.visible_names(),
+            ["alpha.txt", "beta.txt", "gamma.txt", "beta2.txt"],
+        )
+
+    def test_unchecking_include_excludes_locks_editor_and_preserves_edits(self) -> None:
+        a = self.write("alpha.txt", "alpha body")
+        b = self.write("beta.txt", "beta body")
+        self.window._on_files_dropped([str(a), str(b)])
+        table = self.window.table
+        self.assertEqual(table.columnCount(), 5)
+        self.assertEqual(table.horizontalHeaderItem(0).text(), "Include")
+        self.assertEqual(
+            self.include_check("alpha.txt").checkState(), Qt.CheckState.Checked
+        )
+
+        self.open_editor("alpha.txt")
+        self.editor().setPlainText("# Alpha edited\n")
+        self.app.processEvents()
+        key = self.window._selected_keys()[0]
+        self.assertIn(key, self.window._edits)
+        self.assertEqual(self.row_for("alpha.txt")[2], "Edited — save as MD")
+
+        self.set_included("alpha.txt", False)
+        self.assertEqual(
+            self.include_check("alpha.txt").checkState(), Qt.CheckState.Unchecked
+        )
+        self.assertEqual(self.row_for("alpha.txt")[2], "Skipped — excluded by you")
+        self.assertIn("1 excluded", self.window.count_label.text())
+        self.assertNotIn("edited", self.window.count_label.text().lower())
+        self.assertIn(
+            "Excluded 1 file from conversion.", self.window.log_view.toPlainText()
+        )
+        self.assertIn(key, self.window._edits)
+        self.assertIn(key, self.window._excluded)
+        self.assertTrue(self.window.editor_window.isVisible())
+        self.assertTrue(self.editor().isReadOnly())
+        self.assertIn(
+            "excluded", self.editor_window().info_label.text().lower()
+        )
+        self.assertFalse(self.window.edit_btn.isEnabled())
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        self.assertFalse((self.root / "alpha.md").exists())
+        self.assertEqual(
+            (self.root / "beta.md").read_text(encoding="utf-8"), "beta body\n"
+        )
+        self.assertEqual(self.row_for("alpha.txt")[2], "Skipped — excluded by you")
+        self.assertEqual(self.row_for("beta.txt")[2], "Done → beta.md")
+        self.assertIn(key, self.window._edits)
+
+        # Remove the already-converted beta file so the next conversion only
+        # checks that the re-included edit is saved for alpha.
+        self.select_row(self.row_index("beta.txt"))
+        self.window.remove_btn.click()
+        self.app.processEvents()
+        self.assertNotIn("beta.txt", [row[0] for row in self.rows()])
+        self.assertIn(key, self.window._edits)
+
+        self.set_included("alpha.txt", True)
+        self.assertEqual(
+            self.include_check("alpha.txt").checkState(), Qt.CheckState.Checked
+        )
+        self.assertEqual(self.row_for("alpha.txt")[2], "Edited — save as MD")
+        self.assertIn(
+            "Included 1 file in conversion.", self.window.log_view.toPlainText()
+        )
+        self.select_row(self.row_index("alpha.txt"))
+        self.window.edit_btn.click()
+        self.app.processEvents()
+        self.assertTrue(self.window.editor_window.isVisible())
+        self.assertFalse(self.editor().isReadOnly())
+        self.assertEqual(self.editor().toPlainText(), "# Alpha edited\n")
+        self.assertIn(key, self.window._edits)
+        self.assertIn("1 edited", self.window.count_label.text())
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        self.assertEqual(
+            (self.root / "alpha.md").read_text(encoding="utf-8"), "# Alpha edited\n"
+        )
+        self.assertEqual(self.row_for("alpha.txt")[2], "Done → alpha.md")
+
+    def test_excluding_priority_winner_promotes_next_file(self) -> None:
+        from docx import Document
+
+        txt = self.write("Report.txt", "plain")
+        md = self.write("Report.md", "# markdown")
+        docx = self.write("Report.docx")
+        Document().save(str(docx))
+        self.window._on_files_dropped([str(txt), str(md), str(docx)])
+        self.assertIn(
+            "Skipped — duplicate name (kept Report.docx)",
+            self.row_for("Report.txt")[2],
+        )
+        self.assertIn(
+            "Skipped — duplicate name (kept Report.docx)",
+            self.row_for("Report.md")[2],
+        )
+
+        self.set_included("Report.docx", False)
+        self.assertEqual(self.row_for("Report.docx")[2], "Skipped — excluded by you")
+        self.assertEqual(
+            self.row_for("Report.txt")[2],
+            "Skipped — duplicate name (kept Report.md)",
+        )
+        self.assertEqual(self.row_for("Report.md")[2], "Already Markdown — kept as is")
+        self.assertIn("1 excluded", self.window.count_label.text())
+
+        self.set_included("Report.md", False)
+        self.assertEqual(self.row_for("Report.md")[2], "Skipped — excluded by you")
+        self.assertEqual(self.row_for("Report.txt")[2], "Ready — convert to MD")
+        self.assertIn("2 excluded", self.window.count_label.text())
+
+        self.set_included("Report.docx", True)
+        self.assertEqual(self.row_for("Report.docx")[2], "Ready — convert to MD")
+        self.assertEqual(
+            self.row_for("Report.txt")[2],
+            "Skipped — duplicate name (kept Report.docx)",
+        )
+        self.assertEqual(self.row_for("Report.md")[2], "Skipped — excluded by you")
+
+        self.set_included("Report.md", True)
+        self.assertEqual(self.row_for("Report.docx")[2], "Ready — convert to MD")
+        self.assertEqual(
+            self.row_for("Report.md")[2],
+            "Skipped — duplicate name (kept Report.docx)",
+        )
+        self.assertEqual(
+            self.row_for("Report.txt")[2],
+            "Skipped — duplicate name (kept Report.docx)",
+        )
+
+    def test_skip_and_include_selected_bulk_buttons(self) -> None:
+        a = self.write("a.txt", "a")
+        b = self.write("b.txt", "b")
+        c = self.write("c.txt", "c")
+        self.window._on_files_dropped([str(a), str(b), str(c)])
+        self.assertFalse(self.window.skip_selected_btn.isEnabled())
+        self.assertFalse(self.window.include_selected_btn.isEnabled())
+
+        self.select_rows(["a.txt", "b.txt"])
+        self.assertTrue(self.window.skip_selected_btn.isEnabled())
+        self.assertFalse(self.window.include_selected_btn.isEnabled())
+        self.window.skip_selected_btn.click()
+        self.app.processEvents()
+        self.assertEqual(
+            self.window._excluded,
+            {os.path.normcase(str(a)), os.path.normcase(str(b))},
+        )
+        self.assertEqual(self.row_for("a.txt")[2], "Skipped — excluded by you")
+        self.assertEqual(self.row_for("b.txt")[2], "Skipped — excluded by you")
+        self.assertEqual(self.row_for("c.txt")[2], "Ready — convert to MD")
+        self.assertEqual(
+            self.include_check("a.txt").checkState(), Qt.CheckState.Unchecked
+        )
+        self.assertEqual(
+            self.include_check("c.txt").checkState(), Qt.CheckState.Checked
+        )
+        self.assertIn(
+            "Excluded 2 files from conversion.", self.window.log_view.toPlainText()
+        )
+        self.assertFalse(self.window.skip_selected_btn.isEnabled())
+        self.assertTrue(self.window.include_selected_btn.isEnabled())
+
+        self.window.include_selected_btn.click()
+        self.app.processEvents()
+        self.assertEqual(self.window._excluded, set())
+        self.assertEqual(self.row_for("a.txt")[2], "Ready — convert to MD")
+        self.assertEqual(self.row_for("b.txt")[2], "Ready — convert to MD")
+        self.assertEqual(
+            self.include_check("a.txt").checkState(), Qt.CheckState.Checked
+        )
+        self.assertIn(
+            "Included 2 files in conversion.", self.window.log_view.toPlainText()
+        )
+        self.assertTrue(self.window.skip_selected_btn.isEnabled())
+        self.assertFalse(self.window.include_selected_btn.isEnabled())
+
+        # A mixed selection enables both bulk actions.
+        self.set_included("a.txt", False)
+        self.select_rows(["a.txt", "b.txt"])
+        self.assertTrue(self.window.skip_selected_btn.isEnabled())
+        self.assertTrue(self.window.include_selected_btn.isEnabled())
+
+    def test_include_controls_locked_while_converting(self) -> None:
+        a = self.write("a.txt", "a")
+        self.window._on_files_dropped([str(a)])
+        self.select_row(0)
+        self.window._worker = mock.Mock()
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertFalse(self.window.skip_selected_btn.isEnabled())
+        self.assertFalse(self.window.include_selected_btn.isEnabled())
+
+        self.include_check("a.txt").setCheckState(Qt.CheckState.Unchecked)
+        self.app.processEvents()
+        self.assertEqual(
+            self.include_check("a.txt").checkState(), Qt.CheckState.Checked
+        )
+        self.assertEqual(self.window._excluded, set())
+        self.window._skip_selected()
+        self.assertEqual(self.window._excluded, set())
+
+        self.window._worker = None
+        self.set_included("a.txt", False)
+        self.assertIn(os.path.normcase(str(a)), self.window._excluded)
+        self.assertTrue(self.window.include_selected_btn.isEnabled())
+
+        self.window._worker = mock.Mock()
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.include_check("a.txt").setCheckState(Qt.CheckState.Checked)
+        self.app.processEvents()
+        self.assertEqual(
+            self.include_check("a.txt").checkState(), Qt.CheckState.Unchecked
+        )
+        self.assertIn(os.path.normcase(str(a)), self.window._excluded)
+        self.assertFalse(self.window.include_selected_btn.isEnabled())
+        self.assertFalse(self.window.skip_selected_btn.isEnabled())
+
+        self.window._worker = None
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertFalse(self.window.skip_selected_btn.isEnabled())
+        self.assertTrue(self.window.include_selected_btn.isEnabled())
+
+    def test_exclusions_reset_on_remove_clear_and_new_window(self) -> None:
+        a = self.write("a.txt", "a")
+        b = self.write("b.txt", "b")
+        self.window._on_files_dropped([str(a), str(b)])
+        self.set_included("a.txt", False)
+        self.assertIn(os.path.normcase(str(a)), self.window._excluded)
+
+        # Not persisted: a fresh window starts with every file included.
+        restored = MainWindow(settings=self._new_settings())
+        try:
+            restored._on_files_dropped([str(a), str(b)])
+            self.assertEqual(restored._excluded, set())
+            row = restored._row_by_path[os.path.normcase(str(a))]
+            self.assertEqual(
+                restored.table.item(row, 0).checkState(), Qt.CheckState.Checked
+            )
+            self.assertEqual(restored.table.item(row, 4).text(), "Ready — convert to MD")
+        finally:
+            restored._edits.clear()
+            restored.editor_window.hide()
+            restored.close()
+        self.assertFalse(
+            any("excl" in str(key).lower() for key in self.window._settings.allKeys())
+        )
+
+        # Removing an excluded file and adding it again starts included.
+        self.select_row(self.row_index("a.txt"))
+        self.window.remove_btn.click()
+        self.app.processEvents()
+        self.assertNotIn("a.txt", [row[0] for row in self.rows()])
+        self.assertIn("b.txt", [row[0] for row in self.rows()])
+        self.assertNotIn(os.path.normcase(str(a)), self.window._excluded)
+        self.window._on_files_dropped([str(a)])
+        self.assertEqual(self.row_for("a.txt")[2], "Ready — convert to MD")
+        self.assertEqual(
+            self.include_check("a.txt").checkState(), Qt.CheckState.Checked
+        )
+
+        # Clearing the list discards exclusions too.
+        self.set_included("a.txt", False)
+        self.assertIn(os.path.normcase(str(a)), self.window._excluded)
+        self.window.clear_btn.click()
+        self.app.processEvents()
+        self.assertEqual(self.window._excluded, set())
+        self.assertEqual(self.window.table.rowCount(), 0)
+        self.window._on_files_dropped([str(a)])
+        self.assertEqual(self.row_for("a.txt")[2], "Ready — convert to MD")
+        self.assertEqual(
+            self.include_check("a.txt").checkState(), Qt.CheckState.Checked
+        )
+
+    def test_hint_box_is_read_only_tall_scrollable_and_updated(self) -> None:
+        self.window.resize(1040, 900)
+        self.app.processEvents()
+        hint = self.window.hint_box
+        self.assertTrue(hint.isReadOnly())
+        self.assertEqual(
+            hint.verticalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.assertEqual(hint.minimumHeight(), 112)
+        self.assertEqual(hint.maximumHeight(), 112)
+        self.assertFalse(
+            hint.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        )
+        self.assertFalse(hint.acceptDrops())
+        self.assertTrue(hint.tabChangesFocus())
+        text = hint.toPlainText()
+        self.assertIn("Select a file and click Edit Markdown", text)
+        self.assertIn("Search", text)
+        self.assertIn("Include", text)
+        self.assertIn("Skip Selected", text)
+        self.assertIn("never overwritten", text)
+        # Force overflow so scrollability is tested regardless of screen font metrics.
+        hint.setPlainText("\n".join(f"Instruction line {number}" for number in range(30)))
+        self.app.processEvents()
+        self.assertGreater(hint.verticalScrollBar().maximum(), 0)
+
+
+class LayoutAndScrollUiTests(UiTestBase):
+    def test_main_window_uses_whole_window_scroll_area_and_roomier_sections(self) -> None:
+        window = self.window
+        scroll = window.centralWidget()
+        self.assertIsInstance(scroll, QScrollArea)
+        self.assertEqual(scroll.objectName(), "mainScroll")
+        self.assertTrue(scroll.widgetResizable())
+        self.assertEqual(scroll.frameShape(), QFrame.Shape.NoFrame)
+        self.assertEqual(
+            scroll.verticalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.assertEqual(
+            scroll.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        root = scroll.widget()
+        self.assertIsNotNone(root)
+        self.assertEqual(root.objectName(), "root")
+
+        # The scroll area must not swallow drops meant for the window/drop zone.
+        self.assertFalse(scroll.acceptDrops())
+        self.assertFalse(scroll.viewport().acceptDrops())
+        self.assertFalse(root.acceptDrops())
+        self.assertTrue(window.acceptDrops())
+        self.assertTrue(window.drop_zone.acceptDrops())
+
+        self.assertEqual(MainWindow.DEFAULT_WIDTH, 1280)
+        self.assertEqual(MainWindow.DEFAULT_HEIGHT, 900)
+        self.assertEqual(MainWindow.MIN_WIDTH, 1040)
+        self.assertEqual(MainWindow.MIN_HEIGHT, 720)
+        self.assertGreaterEqual(window.drop_zone.minimumHeight(), 128)
+        self.assertGreaterEqual(window.table.minimumHeight(), 190)
+        self.assertGreaterEqual(window.table.verticalHeader().defaultSectionSize(), 42)
+        self.assertEqual(window.hint_box.minimumHeight(), 112)
+        self.assertEqual(window.hint_box.maximumHeight(), 112)
+        self.assertEqual(window.log_view.minimumHeight(), 156)
+        self.assertEqual(window.log_view.maximumHeight(), 156)
+        self.assertEqual(
+            window.table.verticalScrollBarPolicy(),
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
+        self.assertEqual(
+            window.hint_box.verticalScrollBarPolicy(),
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
+        self.assertEqual(
+            window.log_view.verticalScrollBarPolicy(),
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
+        self.assertIn("QScrollArea#mainScroll", STYLESHEET)
+        self.assertIn("QWidget#mainScrollViewport", STYLESHEET)
+
+    def test_main_scroll_and_content_areas_scroll_when_content_overflows(self) -> None:
+        self.window.resize(1280, 900)
+        self.app.processEvents()
+        scroll = self.window.main_scroll
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+
+        # Scrolling the outer area brings the Activity log fully into view.
+        scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+        self.app.processEvents()
+        self.assertEqual(
+            scroll.verticalScrollBar().value(), scroll.verticalScrollBar().maximum()
+        )
+        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+
+        # The file list scrolls vertically when it has more rows than fit.
+        files = [self.write(f"file_{number:02d}.txt", f"body {number}") for number in range(12)]
+        self.window._on_files_dropped([str(path) for path in files])
+        self.app.processEvents()
+        self.assertEqual(self.window.table.rowCount(), 12)
+        self.assertGreater(self.window.table.verticalScrollBar().maximum(), 0)
+
+        # Hint box and Activity log scroll internally on overflow.
+        self.window.hint_box.setPlainText("\n".join(f"Hint {n}" for n in range(40)))
+        self.window._append_log("\n".join(f"Log line {n}" for n in range(40)))
+        self.app.processEvents()
+        self.assertGreater(self.window.hint_box.verticalScrollBar().maximum(), 0)
+        self.assertGreater(self.window.log_view.verticalScrollBar().maximum(), 0)
+
+    def test_center_on_screen_uses_large_default_and_clamps_to_small_screens(self) -> None:
+        window = self.window
+        desktop = mock.Mock()
+        desktop.availableGeometry.return_value = QRect(0, 0, 1920, 1040)
+        with mock.patch("converter.ui.QGuiApplication.primaryScreen", return_value=desktop):
+            window._center_on_screen()
+        self.assertEqual((window.width(), window.height()), (1280, 900))
+        self.assertEqual(
+            (window.minimumWidth(), window.minimumHeight()),
+            (MainWindow.MIN_WIDTH, MainWindow.MIN_HEIGHT),
+        )
+        self.assertTrue(QRect(0, 0, 1920, 1040).contains(window.geometry()))
+
+        offline = mock.Mock()
+        offline.availableGeometry.return_value = QRect(0, 0, 800, 600)
+        with mock.patch("converter.ui.QGuiApplication.primaryScreen", return_value=offline):
+            window._center_on_screen()
+        self.assertLessEqual(window.width(), 800 - MainWindow.SCREEN_MARGIN)
+        self.assertLessEqual(window.height(), 600 - MainWindow.SCREEN_MARGIN)
+        self.assertLessEqual(window.minimumWidth(), 800 - MainWindow.SCREEN_MARGIN)
+        self.assertLessEqual(window.minimumHeight(), 600 - MainWindow.SCREEN_MARGIN)
+        self.assertTrue(QRect(0, 0, 800, 600).contains(window.geometry()))
+
+        tiny = mock.Mock()
+        tiny.availableGeometry.return_value = QRect(0, 0, 500, 400)
+        with mock.patch("converter.ui.QGuiApplication.primaryScreen", return_value=tiny):
+            window._center_on_screen()
+        self.assertEqual((window.minimumWidth(), window.minimumHeight()), (640, 480))
+
+
+class ThemeUiTests(UiTestBase):
+    def test_light_and_dark_stylesheets_and_palettes_are_complete(self) -> None:
+        light = theme.stylesheet_for("light")
+        dark = theme.stylesheet_for("dark")
+        self.assertEqual(theme.LIGHT_STYLESHEET, theme.STYLESHEET)
+        self.assertEqual(theme.DARK_STYLESHEET, dark)
+        self.assertNotEqual(light, dark)
+        self.assertNotIn("$", light)
+        self.assertNotIn("$", dark)
+        for sheet in (light, dark):
+            self.assertIn("QPushButton#themeButton", sheet)
+            self.assertIn("QScrollArea#mainScroll", sheet)
+            self.assertIn("QPlainTextEdit#markdownEditor", sheet)
+            self.assertIn("QTableWidget#fileTable", sheet)
+            self.assertIn("QToolTip", sheet)
+        self.assertIn("#F4F6FB", light)
+        self.assertIn("#FFFFFF", light)
+        self.assertIn("#0F172A", dark)
+        self.assertIn("#151F33", dark)
+        self.assertEqual(set(theme.LIGHT), set(theme.DARK))
+        for mode, window_color, text_color in (
+            ("light", "#f4f6fb", "#1b2333"),
+            ("dark", "#0f172a", "#e2e8f0"),
+        ):
+            palette = theme.palette_for(mode)
+            self.assertEqual(palette.window().color(), QColor(window_color))
+            self.assertEqual(palette.windowText().color(), QColor(text_color))
+        self.assertEqual(theme.normalize_mode("dark"), "dark")
+        self.assertEqual(theme.normalize_mode("DARK"), "dark")
+        self.assertEqual(theme.normalize_mode("light"), "light")
+        self.assertEqual(theme.normalize_mode("purple"), "light")
+        self.assertEqual(theme.normalize_mode(""), "light")
+
+    def test_theme_button_toggles_and_updates_main_window_colors(self) -> None:
+        window = self.window
+        self.assertEqual(window._theme, "light")
+        self.assertEqual(window.theme_btn.objectName(), "themeButton")
+        self.assertEqual(window.theme_btn.text(), "Dark mode")
+        self.assertIn("dark mode", window.theme_btn.toolTip().lower())
+        self.assertEqual(theme.ACTIVE_MODE, "light")
+        self.assertEqual(self.app.styleSheet(), theme.stylesheet_for("light"))
+
+        path = self.write("plain.txt", "hello")
+        window._on_files_dropped([str(path)])
+        row = self.row_index("plain.txt")
+        self.assertEqual(
+            window.table.item(row, 1).foreground().color(), QColor(theme.LIGHT["text"])
+        )
+        self.assertEqual(
+            window.table.item(row, 4).foreground().color(), QColor(theme.LIGHT["ready"])
+        )
+
+        window.theme_btn.click()
+        self.app.processEvents()
+        self.assertEqual(window._theme, "dark")
+        self.assertEqual(theme.ACTIVE_MODE, "dark")
+        self.assertEqual(window.theme_btn.text(), "Light mode")
+        self.assertIn("white mode", window.theme_btn.toolTip().lower())
+        self.assertEqual(self.app.styleSheet(), theme.stylesheet_for("dark"))
+        self.assertEqual(self.app.palette().window().color(), QColor("#0F172A"))
+        self.assertEqual(window._settings.value("theme"), "dark")
+        self.assertEqual(
+            window.table.item(row, 1).foreground().color(), QColor(theme.DARK["text"])
+        )
+        self.assertEqual(
+            window.table.item(row, 4).foreground().color(), QColor(theme.DARK["ready"])
+        )
+
+        window.theme_btn.click()
+        self.app.processEvents()
+        self.assertEqual(window._theme, "light")
+        self.assertEqual(theme.ACTIVE_MODE, "light")
+        self.assertEqual(window.theme_btn.text(), "Dark mode")
+        self.assertEqual(self.app.styleSheet(), theme.stylesheet_for("light"))
+        self.assertEqual(window._settings.value("theme"), "light")
+        self.assertEqual(
+            window.table.item(row, 4).foreground().color(), QColor(theme.LIGHT["ready"])
+        )
+
+    def test_dark_theme_is_restored_and_button_state_matches(self) -> None:
+        self.window._settings.setValue("theme", "dark")
+        self.window._settings.sync()
+        restored = MainWindow(settings=self._new_settings())
+        try:
+            restored.show()
+            self.app.processEvents()
+            self.assertEqual(restored._theme, "dark")
+            self.assertEqual(theme.ACTIVE_MODE, "dark")
+            self.assertEqual(restored.theme_btn.text(), "Light mode")
+            self.assertEqual(self.app.styleSheet(), theme.stylesheet_for("dark"))
+            self.assertEqual(self.app.palette().window().color(), QColor("#0F172A"))
+        finally:
+            restored.close()
+            self.window._set_theme("light", persist=False)
+            self.app.processEvents()
+        self.assertEqual(theme.ACTIVE_MODE, "light")
+
+    def test_theme_switch_remaps_in_progress_status_colors(self) -> None:
+        path = self.write("work.txt", "work")
+        key = os.path.normcase(str(path))
+        self.window._overrides[key] = {
+            "text": "Converting…",
+            "color": theme.LIGHT["warning"],
+            "tooltip": "Conversion in progress…",
+        }
+        self.window._set_theme("dark", persist=False)
+        self.assertEqual(self.window._overrides[key]["color"], theme.DARK["warning"])
+        self.window._set_theme("light", persist=False)
+        self.assertEqual(self.window._overrides[key]["color"], theme.LIGHT["warning"])
 
 
 if __name__ == "__main__":

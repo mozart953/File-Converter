@@ -12,8 +12,14 @@ A small offline Windows desktop app for converting documents between **plain tex
 - **Automatic structure suggestions (offline)** — when the editor opens for an unedited file, local heuristics detect titles, headings and lists, tidy Markdown spacing and apply the suggestion directly in the editor. Detection works with or without blank lines between blocks and on text that is uniformly indented as a whole, so dense pasted text and space-indented files are structured too. **Ctrl+Z** undoes it, **Suggest Structure** re-runs it on the current text, and **Reset Edits** restores the generated preview. No AI, no network, no invented content.
 - **Line-by-line Markdown style panel** — the editor window includes a side panel listing every line of the suggested Markdown with its detected role (Title, Heading, Subheading, Bold, Italic, Bullet, Numbered, Quote, Code, Table, Rule, Text). Select one line or several and click **Title**, **Heading**, **Subheading**, **Bold**, **Italic**, **Code**, **Bullet**, **Numbered**, **Quote**, **Code Block** or **Plain** to restyle them. Changes are undoable with **Ctrl+Z** and count as edits for Convert.
 - **Choose an output folder (optional)** — by default converted files are saved next to their source. Use **Choose Folder…** to send every output (and any extracted DOCX image folder) to one folder instead; the choice is remembered between launches and restored on startup. **Use Source Folders** resets it.
-- **Live per-file status** — each row shows format, location and what will happen (`Ready`, `Edited — save as …`, `Already …`, `Skipped — duplicate name`, `Converting…`, `Done → file`, `Failed — reason`).
-- **Duplicate-name handling** — files with the same base name (case-insensitive) are reduced to one per name. Priority is **DOCX > MD > TXT**; ties keep the file added first. The skipped copies are listed with the file that was kept.
+- **Live per-file status** — each row shows format, location and what will happen (`Ready`, `Edited — save as …`, `Already …`, `Skipped — duplicate name`, `Skipped — excluded by you`, `Converting…`, `Done → file`, `Failed — reason`).
+- **Duplicate-name handling** — by default files with the same base name (case-insensitive) are reduced to one per name. Priority is **DOCX > MD > TXT**; ties keep the file added first. The skipped copies are listed with the file that was kept.
+- **Optional repeated-name queue** — tick **Convert all files with repeated names** in the Files card to keep every repeated-name file in the queue, editable and convertible. Outputs are auto-numbered (`name.md`, `name (1).md`, …) without overwriting anything; the priority winner above gets the plain name. Files already in the target format stay `Already … — kept as is` unless edited. The checkbox is off by default, its choice is remembered between launches (`QSettings` key `queue_duplicates`), and it is locked while a conversion is running.
+- **Search and filter the list** — the search box above the file list filters the visible rows by file name or folder path (case-insensitive). Filtering is view-only: hidden files stay queued and still convert, counts describe the whole list, and clearing the search shows every row again. Newly added files are filtered too, and a search with no matches shows “No files match your search”.
+- **Exclude files from a conversion** — every row has an **Include** checkbox. Untick it, or select rows and click **Skip Selected**, to leave those files out of the conversion; they show `Skipped — excluded by you`, are locked in the editor, and do not take part in duplicate-name priority (the next eligible copy takes over). Use **Include Selected** or tick the checkbox to bring them back. Exclusions last for the current session only, are discarded when a file is removed or the list is cleared, and edits made before excluding are kept and restored when the file is included again.
+- **Roomy, scrollable main window** — the app opens at a larger 1280×900 by default (minimum 1040×720), clamped to fit smaller screens, with more padding and taller Drop, Files, Convert, hint and Activity areas. The whole main window scrolls vertically when it does not fit, and the file list, hint box and Activity log each keep their own vertical scroll bar so no section or instruction is ever clipped.
+- **Dark mode / white mode** — click the **Dark mode** button in the header to switch to a dark theme, or **Light mode** to switch back to the light/white theme. The choice applies across the whole app (main window, Markdown editor, dialogs and controls), is saved in `QSettings` under the key `theme` (`"light"` or `"dark"`, default `"light"`), and is restored on the next launch.
+- **Scrollable instructions** — the hint area under the Convert controls is a taller read-only box with a vertical scroll bar, so the full guidance about editing, saving, searching and excluding is always readable.
 - **Never overwrites** — if a file with the output name already exists (beside the source or in the chosen output folder), the new output is auto-renamed `name (1).ext`, `name (2).ext`, … and the log explains why. Editing a file that is already in the target format (for example MD → MD) saves a new copy rather than touching the original.
 - **Ordered/unordered lists, tables, links, code blocks** survive Markdown → Word as real Word structures (including native Word numbering), and Word → Markdown extracts embedded images to a sibling `<name>_files\` folder.
 - **Background conversion** in a worker thread with progress bar, activity log and partial-failure reporting; the UI stays responsive.
@@ -43,7 +49,7 @@ Details worth knowing:
 
 - Open the editor with **Edit Markdown…** (or `Ctrl+E`) for the selected file, or by double-clicking an editable row. It opens in its own large, resizable window (1060×780 by default, 760×560 minimum) showing the file name, full path, the format it will be saved as, and an info line for suggestions and preview warnings.
 - The editing area is a splitter: the Markdown text editor is on the left and the **Line-by-line styles** panel is on the right. Drag the divider to give either side more room.
-- The main window stays usable while the editor is open. The editor is reusable: it follows whichever row is selected in the file list. Rows that cannot be edited — skipped duplicates, missing or unsupported files, and sources that cannot be previewed — show a read-only explanation instead of text, and the style panel is emptied and disabled.
+- The main window stays usable while the editor is open. The editor is reusable: it follows whichever row is selected in the file list. Rows that cannot be edited — excluded files, skipped duplicates (when **Convert all files with repeated names** is off), missing or unsupported files, and sources that cannot be previewed — show a read-only explanation instead of text, and the style panel is emptied and disabled. Excluding a file keeps any edits made to it; re-including it brings the edited text back.
 - Closing the editor window (**Close**, `Esc` or the window's close button) keeps your edits for **Convert**. Reopening it keeps an existing edit without overwriting it; a file with no edit gets the opening suggestion run again.
 - While a conversion is running the editor is read-only and **Suggest Structure** / **Reset Edits** / **Edit Markdown…** are disabled until it finishes. The style buttons are disabled too, while the line list remains visible for reference.
 - **Reset Edits** discards the current file's edits and restores the generated preview.
@@ -97,19 +103,38 @@ The **Line-by-line styles** panel on the right of the editor lists every line of
 
 ## Duplicate-name rule
 
-When several added files share the same base name (e.g. `Report.txt`, `Report.md`, `Report.docx`), only one survives:
+By default, when several added files share the same base name (e.g. `Report.txt`, `Report.md`, `Report.docx`), only one survives:
 
 1. Highest-priority format wins: **DOCX (3) > MD/Markdown (2) > TXT (1)**.
 2. If formats tie, the file added first wins.
 3. The other files stay visible in the list as `Skipped — duplicate name (kept <winner>)` and are never converted.
 
+### Queueing repeated names
+
+Tick **Convert all files with repeated names** above the file list to keep every repeated-name file instead:
+
+- All supported files with the same name stay in the list as `Ready — convert to …` (or `Already <format> — kept as is` when already in the target format) and stay editable in the Markdown editor.
+- Files are converted in priority order within each repeated name (DOCX > MD > TXT, ties keep the first added). The priority winner gets the plain output name; the others get ` (1)`, ` (2)`… because outputs are never overwritten, whether saved beside the source or in a chosen output folder.
+- A file already in the target format is not converted unless you edit it; it remains `Already <format> — kept as is`, and an edited copy would be saved as an auto-numbered new file.
+- The checkbox is off by default. Your choice is saved in the app settings (`QSettings` key `queue_duplicates`) and restored at the next launch. It is locked while a conversion is running.
+- Turning the option off returns to the one-per-name view; edits already made to a now-skipped duplicate are kept in memory and restored if you turn the option back on.
+
 If the surviving file is already in the selected target format, it is marked `Already <format> — kept as is` and nothing is written for it. Editing its Markdown preview changes the row to `Edited — save as <format>`; converting then saves your edits as a new auto-renamed copy (or into the chosen output folder) and leaves the original untouched.
+
+## Searching and excluding files
+
+- **Search** — type in the search box above the file list to show only rows whose file name or folder path contains the text (case-insensitive). Search only filters the view: hidden rows stay queued and still convert, and the counts and status line still describe the whole list. Files added while a filter is active are filtered too. Clear the box to show every row again.
+- **Include checkbox** — each row starts checked. Unticking **Include** excludes that file immediately: it shows `Skipped — excluded by you`, appears as `excluded` in the summary, is not converted, and its Markdown editor becomes read-only with a short explanation. Excluding a repeated-name priority winner lets the next eligible file take its place.
+- **Bulk actions** — select one or more rows and click **Skip Selected** to exclude them all, or **Include Selected** to bring excluded ones back. Each button is enabled based on the current selection, and both are locked while a conversion is running along with the Include checkboxes.
+- **Edits and exclusions** — edits made before excluding a file are kept in memory; re-including it restores the edited text and its `Edited — save as …` status so Convert saves the edits. Exclusions are session-only: they are not saved between launches, and removing an excluded file or clearing the list discards its exclusion (re-adding the file starts included).
 
 ## Unsaved edits
 
 - Edits are tracked per file and survive switching the target format, selecting other files, and closing/reopening the editor window, since the edited Markdown is the source for every target. A structure suggestion counts as an edit until you undo it (`Ctrl+Z`) or restore the original with **Reset Edits**. Edits are cleared for a file after it converts successfully, or when you click **Reset Edits** on the selected file.
+- Toggling **Convert all files with repeated names** off keeps any edits made to files that become skipped duplicates; they are not converted while skipped and come back when the option is ticked again.
+- Excluding a file keeps its edits; they are not converted while it is excluded and come back when it is included again. Removing an excluded file or clearing the list discards the file and its edit as usual.
 - Closing the editor window does not discard anything. If you have modified previews, the app asks for confirmation before discarding them when you remove the selected files, clear the list, or close the main window (or stop a running conversion). Untouched previews are discarded silently.
-- Conversion runs in a background thread; while it is in progress the editor and file/folder controls are locked.
+- Conversion runs in a background thread; while it is in progress the editor, Include controls and file/folder controls are locked.
 
 ## Limitations
 
@@ -128,7 +153,7 @@ Run `dist\FileConverter.exe` — no Python installation is required. It is a sin
 Typical flow:
 
 1. Drag files onto the window (or click **Add Files…**). Unsupported items and already-listed paths are ignored and noted in **Activity**.
-2. Pick the target format (**Plain text · TXT**, **Markdown · MD** or **Word · DOCX**). Rows update immediately, including duplicate outcomes.
+2. Pick the target format (**Plain text · TXT**, **Markdown · MD** or **Word · DOCX**). Rows update immediately, including duplicate outcomes. Use the search box to find a file by name or folder, untick **Include** (or select rows and click **Skip Selected**) for files you want left out of this conversion, and tick **Convert all files with repeated names** if you want every repeated-name file queued and auto-numbered instead of keeping one per name.
 3. Optionally click **Choose Folder…** to pick a destination folder for all outputs.
 4. Select a file and click **Edit Markdown…** (or double-click the row). The editor window opens and, for an unedited file, applies a local structure suggestion; review or continue editing, use the **Line-by-line styles** panel to restyle individual lines, use **Suggest Structure** to re-run it on your text, or **Reset Edits** to go back to the generated preview. Closing the editor keeps your edits, which are applied when you convert.
 5. Press **Convert** (or `Ctrl+Enter`). Watch progress per row and in the status line.
@@ -140,13 +165,13 @@ Typical flow:
 File-Converter/
 ├─ app.py                  # entry point (QApplication + MainWindow)
 ├─ converter/
-│  ├─ core.py              # planning, dedupe, output naming, atomic writes, convert_file()
+│  ├─ core.py              # planning, dedupe / repeated-name queue, user exclusions, conversion order, output naming, atomic writes, convert_file()
 │  ├─ text_conversion.py   # encoding detection, TXT→MD, MD→TXT
 │  ├─ docx_read.py         # DOCX→Markdown walker
 │  ├─ docx_write.py        # Markdown/TXT→DOCX writer
 │  ├─ structure.py         # offline structure suggestions + line classification and restyling for the style panel
-│  ├─ theme.py             # embedded QSS theme
-│  └─ ui.py                # PySide6 main window, drag & drop, table, separate MarkdownEditorWindow with style panel, output folder, worker thread
+│  ├─ theme.py             # light/dark palettes, tokenized QSS and QPalette helpers
+│  └─ ui.py                # PySide6 main window with whole-window scroll area, drag & drop, table with Include checkboxes, search filter, repeated-name checkbox, scrollable hint box, separate MarkdownEditorWindow with style panel, output folder, worker thread
 ├─ assets/                 # app icon (.ico / .png)
 ├─ scripts/make_icon.py    # regenerates the icon assets
 ├─ tests/
@@ -181,9 +206,9 @@ py -3 -m venv myenv
 .\myenv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-- `tests/test_core.py` — 40 tests: planning/dedupe, auto-rename, output-folder routing and validation, every conversion direction, Markdown previews, edited-Markdown conversion (to MD/TXT/DOCX, including DOCX image handling and same-format copies), images, tables, lists, code, corrupt DOCX, round-trips.
+- `tests/test_core.py` — 48 tests: planning/dedupe, repeated-name queue planning and conversion ordering, exclusions (winner promotion, queue mode, missing/unsupported and path normalization), auto-rename, output-folder routing and validation, every conversion direction, Markdown previews, edited-Markdown conversion (to MD/TXT/DOCX, including DOCX image handling and same-format copies), images, tables, lists, code, corrupt DOCX, round-trips.
 - `tests/test_structure.py` — 25 tests: heading detection (ALL-CAPS, setext, Title Case, numbered sections vs ordered lists), dense no-blank-line text, uniformly space/tab-indented documents with relative indentation preserved, list-marker and indentation normalisation, callout exceptions, wrapped prose, spacing and marker tidying, code/table/image preservation, blockquotes and rules, no-op behaviour, idempotence, source-format informational behaviour, line classification roles/labels, every Markdown style, marker stripping, numbered renumbering, code-block wrapping/toggling, style idempotence and unknown-style errors.
-- `tests/test_ui.py` — 47 offscreen UI tests: adding/ignoring files, drop events, dedupe and target switching, remove/clear, conversions through the worker thread, no-overwrite auto-renaming, partial failure handling, shortcuts, output-folder selection/persistence/fallback, separate editor window behaviour (open/reuse/close, double-click, blocked states, read-only while running, source refresh), editing in the separate window, automatic suggestion on open with undo (including dense text), **Suggest Structure**, **Reset Edits**, style panel rows/roles after suggestion, panel/editor selection syncing, applying styles, multi-line numbering, undo, disabled states and reset, edits applied to each target, edits kept on close, discard confirmations and close behaviour.
+- `tests/test_ui.py` — 69 offscreen UI tests: adding/ignoring files, drop events, dedupe and target switching, remove/clear, conversions through the worker thread, no-overwrite auto-renaming, partial failure handling, shortcuts, repeated-name checkbox default/toggle/persistence/lock and edit preservation, priority-order auto-numbered conversion beside sources and in an output folder, search filtering by name/folder with hidden files still converting, selection reset and filtering of newly added files, Include checkbox exclusion/inclusion, locked editor and edit preservation/restoration for excluded files, priority promotion when excluding a winner, bulk Skip/Include Selected buttons and their enabled states, locked include controls while converting, session-only exclusions reset on remove/clear/new window, read-only scrollable hint box content, output-folder selection/persistence/fallback, whole-window scroll area and scrollbar policies, roomier section sizes and larger default window constants, clamped centring on small screens, scrolling the main window/file list/hint/log on overflow, separate editor window behaviour (open/reuse/close, double-click, blocked states, read-only while running, source refresh), editing in the separate window, automatic suggestion on open with undo (including dense text), **Suggest Structure**, **Reset Edits**, style panel rows/roles after suggestion, panel/editor selection syncing, applying styles, multi-line numbering, undo, disabled states and reset, edits applied to each target, edits kept on close, discard confirmations and close behaviour, and `ThemeUiTests` covering light/dark stylesheets and palettes, the header toggle updating window/table/status colors, persisted dark-theme restore, and in-progress status color remapping when switching themes.
 
 The UI tests set `QT_QPA_PLATFORM=offscreen` automatically, so they also run without a visible desktop.
 
@@ -193,7 +218,7 @@ The UI tests set `QT_QPA_PLATFORM=offscreen` automatically, so they also run wit
 .\build.ps1
 ```
 
-This runs `myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec` and writes `dist\FileConverter.exe` (about 49 MB; 49.4 MB as built for v1.3.0). Equivalent manual command:
+This runs `myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec` and writes `dist\FileConverter.exe` (about 50 MB; 49.4 MB / 51,795,224 bytes as built for v1.7.0). Equivalent manual command:
 
 ```powershell
 .\myenv\Scripts\python.exe -m PyInstaller --noconfirm --clean FileConverter.spec

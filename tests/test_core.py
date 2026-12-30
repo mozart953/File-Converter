@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ from converter.core import (
     ItemStatus,
     TargetFormat,
     build_plan,
+    conversion_order,
     convert_file,
     format_for_path,
     markdown_preview,
@@ -110,6 +112,157 @@ class PlanTests(TempDirTestCase):
         plan = build_plan([txt, txt], TargetFormat.MD)
         self.assertEqual(len(plan.items), 1)
         self.assertEqual(plan.items[0].status, ItemStatus.READY)
+
+    def test_queue_duplicates_keeps_all_files_and_marks_same_format_up_to_date(self) -> None:
+        txt = self.write("notes.txt", "plain")
+        md = self.write("notes.md", "# markdown")
+        docx = self.write("notes.docx")
+        Document().save(str(docx))
+
+        plan = build_plan([txt, md, docx], TargetFormat.MD, queue_duplicates=True)
+        self.assertEqual(
+            [Path(item.path).name for item in plan.items],
+            ["notes.txt", "notes.md", "notes.docx"],
+        )
+        by_name = {Path(item.path).name: item for item in plan.items}
+        self.assertEqual(by_name["notes.txt"].status, ItemStatus.READY)
+        self.assertEqual(by_name["notes.md"].status, ItemStatus.UP_TO_DATE)
+        self.assertIn("Already Markdown", by_name["notes.md"].detail)
+        self.assertEqual(by_name["notes.docx"].status, ItemStatus.READY)
+        self.assertEqual(plan.count(ItemStatus.DUPLICATE), 0)
+        self.assertEqual(len(plan.ready), 2)
+
+    def test_queue_duplicates_same_format_copies_stay_up_to_date(self) -> None:
+        first = self.write("a/report.md", "# one")
+        second = self.write("b/report.md", "# two")
+        plan = build_plan([first, second], TargetFormat.MD, queue_duplicates=True)
+        self.assertEqual(len(plan.items), 2)
+        self.assertEqual(
+            [item.status for item in plan.items],
+            [ItemStatus.UP_TO_DATE, ItemStatus.UP_TO_DATE],
+        )
+        self.assertEqual(plan.ready, [])
+
+    def test_queue_duplicates_still_ignores_exact_paths_unsupported_and_missing(self) -> None:
+        txt = self.write("a.txt", "hello")
+        pdf = self.write("file.pdf", "x")
+        missing = self.root / "gone.txt"
+        plan = build_plan(
+            [txt, txt, pdf, missing], TargetFormat.MD, queue_duplicates=True
+        )
+        self.assertEqual(
+            [item.status for item in plan.items],
+            [ItemStatus.READY, ItemStatus.UNSUPPORTED, ItemStatus.MISSING],
+        )
+
+    def test_conversion_order_groups_names_and_puts_priority_winner_first(self) -> None:
+        txt = self.write("Report.txt", "plain")
+        notes = self.write("notes.txt", "notes")
+        md = self.write("Report.md", "# report")
+        docx = self.write("Report.docx")
+        Document().save(str(docx))
+        other = self.write("other.txt", "other")
+
+        plan = build_plan(
+            [txt, notes, md, docx, other], TargetFormat.MD, queue_duplicates=True
+        )
+        ordered = conversion_order(plan.ready)
+        self.assertEqual(
+            [Path(item.path).name for item in ordered],
+            ["Report.docx", "Report.txt", "notes.txt", "other.txt"],
+        )
+
+        # Same-format ties keep the earlier-added file first.
+        first = self.write("a/report.docx")
+        second = self.write("b/report.docx")
+        Document().save(str(first))
+        Document().save(str(second))
+        tie_plan = build_plan([second, first], TargetFormat.MD, queue_duplicates=True)
+        self.assertEqual(
+            [item.path for item in conversion_order(tie_plan.ready)],
+            [second, first],
+        )
+
+    def test_excluded_winner_is_skipped_and_next_priority_becomes_ready(self) -> None:
+        txt = self.write("notes.txt", "plain")
+        md = self.write("notes.md", "# markdown")
+        docx = self.write("notes.docx")
+        Document().save(str(docx))
+
+        plan = build_plan([txt, md, docx], TargetFormat.TXT, excluded_keys=[docx])
+        by_name = {item.path.name: item for item in plan.items}
+        self.assertEqual(by_name["notes.docx"].status, ItemStatus.EXCLUDED)
+        self.assertEqual(by_name["notes.docx"].detail, "Excluded by user")
+        self.assertEqual(by_name["notes.md"].status, ItemStatus.READY)
+        self.assertEqual(by_name["notes.txt"].status, ItemStatus.DUPLICATE)
+        self.assertEqual(Path(by_name["notes.txt"].kept_path).name, "notes.md")
+        self.assertEqual([item.path.name for item in plan.ready], ["notes.md"])
+
+        # Excluding the next winner promotes the lowest-priority copy, which is
+        # already TXT so it is reported as up to date instead of duplicated.
+        plan2 = build_plan([txt, md, docx], TargetFormat.TXT, excluded_keys=[docx, md])
+        by_name = {item.path.name: item for item in plan2.items}
+        self.assertEqual(by_name["notes.md"].status, ItemStatus.EXCLUDED)
+        self.assertEqual(by_name["notes.txt"].status, ItemStatus.UP_TO_DATE)
+        self.assertEqual(plan2.ready, [])
+
+        # Without exclusions the DOCX is the priority winner again.
+        restored = build_plan([txt, md, docx], TargetFormat.TXT)
+        restored_by_name = {item.path.name: item for item in restored.items}
+        self.assertEqual(restored_by_name["notes.docx"].status, ItemStatus.READY)
+        self.assertEqual(restored_by_name["notes.md"].status, ItemStatus.DUPLICATE)
+        self.assertEqual(restored_by_name["notes.txt"].status, ItemStatus.DUPLICATE)
+
+    def test_excluded_files_stay_out_when_queue_duplicates_is_on(self) -> None:
+        txt = self.write("notes.txt", "plain")
+        md = self.write("notes.md", "# markdown")
+        docx = self.write("notes.docx")
+        Document().save(str(docx))
+
+        plan = build_plan(
+            [txt, md, docx],
+            TargetFormat.MD,
+            queue_duplicates=True,
+            excluded_keys=[md],
+        )
+        by_name = {item.path.name: item for item in plan.items}
+        self.assertEqual(by_name["notes.md"].status, ItemStatus.EXCLUDED)
+        self.assertEqual(by_name["notes.txt"].status, ItemStatus.READY)
+        self.assertEqual(by_name["notes.docx"].status, ItemStatus.READY)
+        self.assertEqual(
+            [item.path.name for item in plan.ready],
+            ["notes.txt", "notes.docx"],
+        )
+        ordered = conversion_order(plan.ready)
+        self.assertEqual(
+            [item.path.name for item in ordered], ["notes.docx", "notes.txt"]
+        )
+
+    def test_excluded_checked_before_missing_and_unsupported(self) -> None:
+        pdf = self.write("file.pdf", "x")
+        missing = self.root / "nope.txt"
+        plan = build_plan(
+            [pdf, missing], TargetFormat.MD, excluded_keys=[pdf, missing]
+        )
+        self.assertEqual(
+            [item.status for item in plan.items],
+            [ItemStatus.EXCLUDED, ItemStatus.EXCLUDED],
+        )
+        self.assertEqual(plan.ready, [])
+
+    def test_excluded_keys_are_normalized_like_plan_paths(self) -> None:
+        txt = self.write("folder/notes.txt", "plain")
+        variants = [
+            str(txt.parent / "." / txt.name),
+            str(txt.parent / ".." / txt.parent.name / txt.name),
+        ]
+        if os.name == "nt":
+            variants.append(str(txt).upper())
+        for excluded in variants:
+            with self.subTest(excluded=excluded):
+                plan = build_plan([txt], TargetFormat.MD, excluded_keys=[excluded])
+                self.assertEqual(plan.items[0].status, ItemStatus.EXCLUDED)
+                self.assertEqual(plan.ready, [])
 
 
 class OutputNamingTests(TempDirTestCase):

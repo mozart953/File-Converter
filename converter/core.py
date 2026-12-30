@@ -70,6 +70,7 @@ class ItemStatus(str, Enum):
     READY = "ready"
     UP_TO_DATE = "up_to_date"
     DUPLICATE = "duplicate"
+    EXCLUDED = "excluded"
     UNSUPPORTED = "unsupported"
     MISSING = "missing"
 
@@ -99,18 +100,31 @@ class Plan:
         return sum(1 for item in self.items if item.status == status)
 
 
-def build_plan(paths: Iterable[str | Path], target: TargetFormat | str) -> Plan:
+def build_plan(
+    paths: Iterable[str | Path],
+    target: TargetFormat | str,
+    queue_duplicates: bool = False,
+    excluded_keys: Iterable[str | Path] | None = None,
+) -> Plan:
     """Decide what will happen to each file for the selected target format.
 
     Rules:
-    * Files sharing the same base name (case-insensitive) are reduced to one:
-      DOCX beats MD beats TXT; ties keep the first file in the list.
-    * The surviving file is converted to the target format. If it is already
-      in that format, it is reported as UP_TO_DATE.
+    * Paths listed in ``excluded_keys`` stay in the plan as EXCLUDED and do not
+      take part in duplicate-name priority or conversion.
+    * Files sharing the same base name (case-insensitive) are reduced to one by
+      default: DOCX beats MD beats TXT; ties keep the first file in the list.
+      When ``queue_duplicates`` is True all of them are kept instead.
+    * Every kept file is converted to the target format. If it is already in
+      that format, it is reported as UP_TO_DATE.
     * Unsupported / missing files are reported and skipped.
     * Exact duplicate paths are ignored.
     """
     target_fmt = coerce_target(target)
+    excluded: set[str] = set()
+    for raw_excluded in excluded_keys or ():
+        excluded.add(
+            os.path.normcase(os.path.abspath(str(raw_excluded)))
+        )
     entries: list[tuple[PlanItem, str]] = []
     winners: dict[str, PlanItem] = {}
     seen_paths: set[str] = set()
@@ -123,6 +137,15 @@ def build_plan(paths: Iterable[str | Path], target: TargetFormat | str) -> Plan:
         seen_paths.add(key)
 
         fmt = format_for_path(path)
+        if key in excluded:
+            item = PlanItem(
+                path=path,
+                fmt=fmt,
+                status=ItemStatus.EXCLUDED,
+                detail="Excluded by user",
+            )
+            entries.append((item, ""))
+            continue
         if not path.is_file():
             item = PlanItem(path=path, fmt=fmt, status=ItemStatus.MISSING, detail="File not found")
             entries.append((item, ""))
@@ -149,16 +172,44 @@ def build_plan(paths: Iterable[str | Path], target: TargetFormat | str) -> Plan:
     for item, stem in entries:
         if item.status is not ItemStatus.READY:
             continue
-        winner = winners[stem]
-        if winner is not item:
-            item.status = ItemStatus.DUPLICATE
-            item.kept_path = winner.path
-            item.detail = f"Duplicate name — kept {winner.path.name}"
-        elif item.fmt == target_fmt.value:
+        if not queue_duplicates:
+            winner = winners[stem]
+            if winner is not item:
+                item.status = ItemStatus.DUPLICATE
+                item.kept_path = winner.path
+                item.detail = f"Duplicate name — kept {winner.path.name}"
+                continue
+        if item.fmt == target_fmt.value:
             item.status = ItemStatus.UP_TO_DATE
             item.detail = f"Already {FORMATS[target_fmt.value].label}"
 
     return Plan(target=target_fmt, items=[item for item, _ in entries])
+
+
+def conversion_order(items: Iterable[PlanItem]) -> list[PlanItem]:
+    """Order files to convert when repeated names are queued.
+
+    Files are grouped by case-insensitive base name in first-appearance order;
+    within a group the normal priority winner converts first (DOCX > MD > TXT,
+    ties keep the earlier item) so it receives the unnumbered output name.
+    """
+    grouped: dict[str, list[tuple[int, PlanItem]]] = {}
+    group_order: list[str] = []
+    for index, item in enumerate(items):
+        stem = item.path.stem.casefold()
+        if stem not in grouped:
+            grouped[stem] = []
+            group_order.append(stem)
+        grouped[stem].append((index, item))
+
+    ordered: list[PlanItem] = []
+    for stem in group_order:
+        group = grouped[stem]
+        group.sort(
+            key=lambda pair: (-FORMAT_PRIORITY.get(pair[1].fmt or "", 0), pair[0])
+        )
+        ordered.extend(item for _index, item in group)
+    return ordered
 
 
 def unique_output_path(
