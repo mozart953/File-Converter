@@ -47,9 +47,114 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".docx": "docx",
 }
 
+#: Characters Windows does not allow in a file name (path separators included).
+_INVALID_NAME_CHARS = frozenset('<>:"/\\|?*')
+#: Device names that Windows reserves even when an extension is appended.
+_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+MAX_BASE_NAME_LENGTH = 200
+
 
 class ConversionError(Exception):
     """A user-presentable conversion failure."""
+
+
+def validate_base_name(name: str) -> str:
+    """Return a trimmed, Windows-safe file base name (without extension).
+
+    Raises ConversionError with a readable explanation when the name is empty,
+    too long, contains characters Windows forbids, ends with a period, or is a
+    reserved Windows device name.
+    """
+    if not isinstance(name, str):
+        raise ConversionError("Enter a file name.")
+    cleaned = name.strip()
+    if not cleaned:
+        raise ConversionError("Enter a file name.")
+    if cleaned in {".", ".."}:
+        raise ConversionError("A file name cannot be “.” or “..”.")
+    if cleaned.endswith("."):
+        raise ConversionError("A file name cannot end with a period.")
+    if any(
+        character in _INVALID_NAME_CHARS or ord(character) < 32
+        for character in cleaned
+    ):
+        raise ConversionError(
+            'A file name cannot contain any of these characters: < > : " / \\ | ? *'
+        )
+    if len(cleaned) > MAX_BASE_NAME_LENGTH:
+        raise ConversionError(
+            f"A file name can be at most {MAX_BASE_NAME_LENGTH} characters long."
+        )
+    device = cleaned.split(".", 1)[0].rstrip(" ").upper()
+    if device in _RESERVED_NAMES:
+        raise ConversionError(
+            f"“{cleaned}” is a reserved Windows name. Choose another name."
+        )
+    return cleaned
+
+
+def rename_source_file(source: str | Path, new_base_name: str) -> Path:
+    """Rename a real file on disk, keeping its extension and never overwriting.
+
+    Returns the new Path. Only the base name is taken from ``new_base_name``;
+    the original suffix (including its casing) is preserved. A case-only rename
+    on the same file is allowed. Raises ConversionError on invalid names,
+    missing files, existing destinations, or filesystem errors.
+    """
+    source_path = Path(source)
+    stem = validate_base_name(new_base_name)
+    if not source_path.is_file():
+        raise ConversionError("File not found.")
+    suffix = source_path.suffix
+    destination = source_path.with_name(f"{stem}{suffix}")
+
+    same_normalized = os.path.normcase(str(destination)) == os.path.normcase(
+        str(source_path)
+    )
+    if not same_normalized:
+        if destination.exists():
+            raise ConversionError(
+                f"A file named “{destination.name}” already exists in this folder."
+            )
+        # Match Windows' case-insensitive collision rules even on case-sensitive filesystems.
+        target_key = os.path.normcase(destination.name)
+        try:
+            entries = list(source_path.parent.iterdir())
+        except OSError as exc:
+            raise ConversionError(f"Could not access the folder: {exc}") from exc
+        for entry in entries:
+            if os.path.normcase(entry.name) == target_key:
+                raise ConversionError(
+                    f"A file named “{destination.name}” already exists in this folder."
+                )
+
+    if destination.name == source_path.name:
+        return source_path
+    try:
+        os.rename(source_path, destination)
+    except FileExistsError as exc:
+        raise ConversionError(
+            f"A file named “{destination.name}” already exists in this folder."
+        ) from exc
+    except PermissionError as exc:
+        raise ConversionError(
+            f"Permission denied while renaming “{source_path.name}”. "
+            "Close the file if it is open in another app and try again."
+        ) from exc
+    except OSError as exc:
+        raise ConversionError(f"Could not rename the file: {exc}") from exc
+    return destination
 
 
 def coerce_target(target: TargetFormat | str) -> TargetFormat:
@@ -216,13 +321,17 @@ def unique_output_path(
     source: str | Path,
     target: TargetFormat | str,
     output_dir: str | Path | None = None,
+    output_stem: str | None = None,
 ) -> tuple[Path, bool]:
-    """Return (output_path, renamed) in output_dir or beside the source, never overwriting."""
+    """Return (output_path, renamed) in output_dir or beside the source, never overwriting.
+
+    ``output_stem`` optionally replaces the source base name with a custom one.
+    """
     source = Path(source)
     target_fmt = coerce_target(target)
     extension = FORMATS[target_fmt.value].extension
     parent = Path(output_dir) if output_dir is not None else source.parent
-    stem = source.stem
+    stem = validate_base_name(output_stem) if output_stem is not None else source.stem
 
     candidate = parent / f"{stem}{extension}"
     if not candidate.exists():
@@ -391,12 +500,15 @@ def convert_file(
     target: TargetFormat | str,
     output_dir: str | Path | None = None,
     markdown_text: str | None = None,
+    output_stem: str | None = None,
 ) -> ConversionResult:
     """Convert one file, writing the result next to the source or in output_dir.
 
     Existing files are never overwritten: the output becomes ``name (1).ext`` etc.
     When ``markdown_text`` is given it is used as the (possibly edited)
     intermediate Markdown instead of converting the source's original content.
+    ``output_stem`` optionally sets a custom output base name; the extension
+    still follows the target format.
     Raises ConversionError with a readable message on failure.
     """
     source_path = Path(source)
@@ -413,7 +525,9 @@ def convert_file(
         raise ConversionError(f"Already a {target_info.label} file.")
 
     destination = _validate_output_dir(output_dir)
-    output_path, renamed = unique_output_path(source_path, target_fmt, destination)
+    output_path, renamed = unique_output_path(
+        source_path, target_fmt, destination, output_stem=output_stem
+    )
     warnings: list[str] = []
 
     try:

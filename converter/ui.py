@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -71,11 +72,14 @@ from .core import (
     PlanItem,
     TargetFormat,
     build_plan,
+    coerce_target,
     conversion_order,
     convert_file,
     format_for_path,
     markdown_preview,
+    rename_source_file,
     unique_output_path,
+    validate_base_name,
 )
 from .structure import (
     STYLE_SPECS,
@@ -239,9 +243,10 @@ class DropZone(QFrame):
 
 
 class FileTable(QTableWidget):
-    """File list with a painted empty-state message and Delete-key support."""
+    """File list with a painted empty-state message and Delete/F2 support."""
 
     deletePressed = Signal()
+    renamePressed = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(0, 5, parent)
@@ -289,6 +294,10 @@ class FileTable(QTableWidget):
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.deletePressed.emit()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_F2:
+            self.renamePressed.emit()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -349,6 +358,7 @@ class ConversionWorker(QThread):
         target: str,
         output_dir: str | None = None,
         edits: dict[str, str] | None = None,
+        output_stems: dict[str, str] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -356,6 +366,7 @@ class ConversionWorker(QThread):
         self._target = target
         self._output_dir = output_dir
         self._edits = edits or {}
+        self._output_stems = output_stems or {}
 
     def run(self) -> None:  # noqa: D401 (Qt entry point)
         total = len(self._paths)
@@ -367,17 +378,20 @@ class ConversionWorker(QThread):
             try:
                 key = os.path.normcase(os.path.abspath(path))
                 edited = self._edits.get(key)
+                output_stem = self._output_stems.get(key)
                 result = convert_file(
                     Path(path),
                     self._target,
                     output_dir=self._output_dir,
                     markdown_text=edited,
+                    output_stem=output_stem,
                 )
                 details: list[str] = []
                 if edited is not None:
                     details.append("saved your edits")
                 if result.renamed:
-                    expected = Path(path).with_suffix(FORMATS[self._target].extension).name
+                    stem = output_stem or Path(path).stem
+                    expected = f"{stem}{FORMATS[self._target].extension}"
                     where = " in the output folder" if self._output_dir else ""
                     details.append(f"auto-renamed because {expected} already exists{where}")
                 if result.warnings:
@@ -389,6 +403,157 @@ class ConversionWorker(QThread):
                 self.fileFinished.emit(index, path, False, f"Unexpected error: {exc}", "")
             done += 1
             self.progressChanged.emit(done, total)
+
+
+class RenameDialog(QDialog):
+    """Modal dialog for renaming an input file and/or customizing its output name."""
+
+    def __init__(
+        self,
+        source: str | Path,
+        target: TargetFormat | str,
+        output_stem: str | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("renameDialog")
+        self.setWindowTitle("Rename file — File Converter")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        icon_file = resource_path("assets/icon.ico")
+        if icon_file.exists():
+            self.setWindowIcon(QIcon(str(icon_file)))
+
+        source_path = Path(source)
+        target_fmt = coerce_target(target)
+        target_info = FORMATS[target_fmt.value]
+        initial_input = source_path.stem
+        initial_output = output_stem if output_stem is not None else initial_input
+        self._result: tuple[str, str] | None = None
+        self._output_follows_input = initial_output == initial_input
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(8)
+
+        title = QLabel("Rename file")
+        title.setObjectName("renameTitle")
+        hint = QLabel(
+            "Edit the input name to rename the actual file on disk, and/or the output name "
+            "used when you convert. Extensions are fixed; output names last for this session only."
+        )
+        hint.setObjectName("renameHint")
+        hint.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(hint)
+        layout.addSpacing(4)
+
+        input_label = QLabel("Input file name")
+        input_label.setObjectName("renameFieldLabel")
+        input_row = QHBoxLayout()
+        input_row.setSpacing(6)
+        self.input_edit = QLineEdit(initial_input)
+        self.input_edit.setObjectName("renameInput")
+        self.input_edit.setAccessibleName("Input file name")
+        self.input_edit.setClearButtonEnabled(True)
+        self.input_edit.setToolTip(
+            "Changes the real file on disk after confirmation. The extension stays the same."
+        )
+        self.input_edit.textEdited.connect(self._on_input_edited)
+        self.input_suffix = QLabel(source_path.suffix)
+        self.input_suffix.setObjectName("renameSuffix")
+        self.input_suffix.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.input_suffix.setMinimumWidth(58)
+        self.input_suffix.setToolTip("The input extension is kept")
+        input_row.addWidget(self.input_edit, 1)
+        input_row.addWidget(self.input_suffix)
+        layout.addWidget(input_label)
+        layout.addLayout(input_row)
+
+        output_label = QLabel(f"Output file name · {target_info.label}")
+        output_label.setObjectName("renameFieldLabel")
+        output_row = QHBoxLayout()
+        output_row.setSpacing(6)
+        self.output_edit = QLineEdit(initial_output)
+        self.output_edit.setObjectName("renameInput")
+        self.output_edit.setAccessibleName("Output file name")
+        self.output_edit.setClearButtonEnabled(True)
+        self.output_edit.setToolTip(
+            "Base name for the converted file. The target format extension is added automatically."
+        )
+        self.output_edit.textEdited.connect(self._on_output_edited)
+        self.output_suffix = QLabel(target_info.extension)
+        self.output_suffix.setObjectName("renameSuffix")
+        self.output_suffix.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.output_suffix.setMinimumWidth(58)
+        self.output_suffix.setToolTip("The output extension follows the selected target format")
+        output_row.addWidget(self.output_edit, 1)
+        output_row.addWidget(self.output_suffix)
+        layout.addWidget(output_label)
+        layout.addLayout(output_row)
+
+        note = QLabel(
+            "Existing output files are never overwritten — (1), (2)… is added when a name is taken."
+        )
+        note.setObjectName("renameNote")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("renameError")
+        self.error_label.setWordWrap(True)
+        self.error_label.setMinimumHeight(18)
+        layout.addWidget(self.error_label)
+        layout.addSpacing(4)
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(8)
+        button_row.addStretch(1)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setObjectName("secondaryButton")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setObjectName("primaryButton")
+        self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_btn.setMinimumWidth(104)
+        self.apply_btn.setDefault(True)
+        self.apply_btn.setAutoDefault(False)
+        self.apply_btn.clicked.connect(self._apply)
+        self.cancel_btn.setAutoDefault(False)
+        button_row.addWidget(self.cancel_btn)
+        button_row.addWidget(self.apply_btn)
+        layout.addLayout(button_row)
+
+    def _on_input_edited(self, text: str) -> None:
+        self.error_label.setText("")
+        if self._output_follows_input:
+            self.output_edit.setText(text)
+
+    def _on_output_edited(self, _text: str) -> None:
+        self.error_label.setText("")
+        self._output_follows_input = False
+
+    def _validate(self) -> tuple[str, str] | None:
+        try:
+            input_stem = validate_base_name(self.input_edit.text())
+            output_stem = validate_base_name(self.output_edit.text())
+        except ConversionError as exc:
+            self.error_label.setText(str(exc))
+            return None
+        self.error_label.setText("")
+        return input_stem, output_stem
+
+    def _apply(self) -> None:
+        values = self._validate()
+        if values is None:
+            return
+        self._result = values
+        self.accept()
+
+    def names(self) -> tuple[str, str] | None:
+        """Return the validated (input_stem, output_stem) after Apply, else None."""
+        return self._result
 
 
 class MarkdownEditorWindow(QWidget):
@@ -840,6 +1005,8 @@ class MainWindow(QMainWindow):
         self._editor_key: str | None = None
         self._editor_loaded_key: str | None = None
         self._suggestion_meta: dict[str, tuple[str, list[str]]] = {}
+        # Session-only custom output base names, keyed like the other per-file maps.
+        self._output_names: dict[str, str] = {}
         self._output_dir: Path | None = None
         self._startup_note = self._load_output_folder_setting()
         self._queue_duplicates = self._load_queue_duplicates_setting()
@@ -946,6 +1113,14 @@ class MainWindow(QMainWindow):
         )
         self.edit_btn.setEnabled(False)
         self.edit_btn.clicked.connect(self._open_editor_for_selected)
+        self.rename_btn = QPushButton("Rename…")
+        self.rename_btn.setObjectName("secondaryButton")
+        self.rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rename_btn.setToolTip(
+            "Rename the selected input file on disk or set a custom output name (F2)"
+        )
+        self.rename_btn.setEnabled(False)
+        self.rename_btn.clicked.connect(self._rename_selected)
         self.remove_btn = QPushButton("Remove Selected")
         self.remove_btn.setObjectName("ghostButton")
         self.remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -961,6 +1136,7 @@ class MainWindow(QMainWindow):
         files_header.addWidget(self.count_label)
         files_header.addStretch(1)
         files_header.addWidget(self.edit_btn)
+        files_header.addWidget(self.rename_btn)
         files_header.addWidget(self.remove_btn)
         files_header.addWidget(self.clear_btn)
         files_layout.addLayout(files_header)
@@ -1015,6 +1191,7 @@ class MainWindow(QMainWindow):
         self.table.itemDoubleClicked.connect(self._on_row_double_clicked)
         self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.deletePressed.connect(self._remove_selected)
+        self.table.renamePressed.connect(self._rename_selected)
         files_layout.addWidget(self.table, 1)
         outer.addWidget(files_card, 1)
 
@@ -1110,11 +1287,12 @@ class MainWindow(QMainWindow):
         self.hint_box.setTabChangesFocus(True)
         self.hint_box.setPlainText(
             "Select a file and click Edit Markdown… (or double-click it) to review and edit its "
-            "Markdown in a separate window before converting. Outputs are saved next to each source "
-            "file or in your chosen folder. Existing files are never overwritten — new files "
-            "automatically get a “(1)”, “(2)”… suffix. Use Search to filter the visible list "
-            "(hidden files still convert); untick Include or select files and click Skip Selected "
-            "to leave them out of a conversion."
+            "Markdown in a separate window before converting. Select a row and click Rename… "
+            "(or press F2) to rename the input file on disk or set a custom output name before "
+            "converting. Outputs are saved next to each source file or in your chosen folder. "
+            "Existing files are never overwritten — new files automatically get a “(1)”, “(2)”… "
+            "suffix. Use Search to filter the visible list (hidden files still convert); untick "
+            "Include or select files and click Skip Selected to leave them out of a conversion."
         )
         convert_layout.addWidget(self.hint_box)
         outer.addWidget(convert_card)
@@ -1324,6 +1502,7 @@ class MainWindow(QMainWindow):
         for sequence, handler in (
             ("Ctrl+O", self._browse_files),
             ("Ctrl+E", self._open_editor_for_selected),
+            ("F2", self._rename_selected),
             ("Ctrl+Return", self._start_conversion),
             ("Ctrl+Enter", self._start_conversion),
         ):
@@ -1629,6 +1808,7 @@ class MainWindow(QMainWindow):
                 self._edits.pop(key, None)
                 self._previews.pop(key, None)
                 self._suggestion_meta.pop(key, None)
+                self._output_names.pop(key, None)
             if self._editor_key in remove or self._editor_loaded_key in remove:
                 self._hide_editor_after_removal()
             self._overrides.clear()
@@ -1646,6 +1826,7 @@ class MainWindow(QMainWindow):
         self._edits.clear()
         self._previews.clear()
         self._suggestion_meta.clear()
+        self._output_names.clear()
         self._hide_editor_after_removal()
         self._refresh_view()
         self._append_log("Cleared the file list.")
@@ -1656,6 +1837,113 @@ class MainWindow(QMainWindow):
         self.editor_window.set_actions_enabled(False, False)
         self.editor_window.set_editor_read_only(True)
         self.editor_window.hide()
+
+    # ----------------------------------------------------------- rename
+    def _rename_selected_key(self) -> str | None:
+        if self._worker is not None:
+            return None
+        keys = self._selected_keys()
+        if len(keys) != 1:
+            return None
+        key = keys[0]
+        item = self._item_by_key.get(key)
+        if item is None or item.status in (ItemStatus.MISSING, ItemStatus.UNSUPPORTED):
+            return None
+        if not item.path.is_file():
+            return None
+        return key
+
+    def _remap_after_input_rename(
+        self, old_key: str, new_key: str, new_path: Path
+    ) -> None:
+        self._paths = [
+            str(new_path)
+            if os.path.normcase(os.path.abspath(path)) == old_key
+            else path
+            for path in self._paths
+        ]
+        if old_key in self._excluded:
+            self._excluded.discard(old_key)
+            self._excluded.add(new_key)
+        for mapping in (
+            self._edits,
+            self._previews,
+            self._suggestion_meta,
+            self._output_names,
+        ):
+            if old_key in mapping:
+                mapping[new_key] = mapping.pop(old_key)
+        self._overrides.pop(old_key, None)
+        if self._editor_key == old_key:
+            self._editor_key = new_key
+        if self._editor_loaded_key == old_key:
+            self._editor_loaded_key = new_key
+
+    def _rename_selected(self) -> None:
+        if self._worker is not None:
+            return
+        key = self._rename_selected_key()
+        if key is None:
+            return
+        item = self._item_by_key[key]
+        target = self._target
+        dialog = RenameDialog(
+            item.path, target, self._output_names.get(key), parent=self
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.names()
+        if values is None:
+            return
+        new_input_stem, new_output_stem = values
+        old_path = item.path
+        old_name = old_path.name
+        new_input_name = f"{new_input_stem}{old_path.suffix}"
+        input_changed = new_input_name != old_name
+        final_path = old_path
+        final_key = key
+
+        if input_changed:
+            confirmed = QMessageBox.question(
+                self,
+                "Rename input file?",
+                f"Rename “{old_name}” to “{new_input_name}”?\n\n"
+                f"This renames the actual file on disk in:\n{old_path.parent}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if confirmed != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                final_path = rename_source_file(old_path, new_input_stem)
+            except ConversionError as exc:
+                QMessageBox.warning(self, "Rename failed", str(exc))
+                self._append_log(f"Could not rename {old_name}: {exc}")
+                return
+            final_key = os.path.normcase(os.path.abspath(str(final_path)))
+            self._remap_after_input_rename(key, final_key, final_path)
+
+        previous_output = self._output_names.get(final_key)
+        extension = FORMATS[target.value].extension
+        if new_output_stem == final_path.stem:
+            self._output_names.pop(final_key, None)
+            output_reset = previous_output is not None
+            output_is_custom = False
+        else:
+            self._output_names[final_key] = new_output_stem
+            output_reset = False
+            output_is_custom = True
+
+        self._overrides.pop(final_key, None)
+        self._refresh_view(selected_keys_override=[final_key])
+        if input_changed:
+            self._append_log(f"Renamed input {old_name} → {final_path.name}.")
+        if output_is_custom:
+            self._append_log(
+                f"Output name for {final_path.name} set to {new_output_stem}{extension}."
+            )
+        elif output_reset:
+            self._append_log(f"Output name for {final_path.name} reset to default.")
 
     # ------------------------------------------------------ output folder
     def _choose_output_folder(self) -> None:
@@ -1710,8 +1998,13 @@ class MainWindow(QMainWindow):
     def _destination_for(self, source: Path) -> Path:
         return self._output_dir if self._output_dir is not None else source.parent
 
+    def _custom_output_stem(self, item: PlanItem) -> str | None:
+        key = os.path.normcase(str(item.path))
+        return self._output_names.get(key)
+
     def _planned_status(self, item: PlanItem) -> tuple[str, str, str]:
         info = FORMATS[self._target.value]
+        custom = self._custom_output_stem(item)
         if item.status is ItemStatus.READY:
             destination = self._destination_for(item.path)
             where = (
@@ -1719,18 +2012,29 @@ class MainWindow(QMainWindow):
                 if self._output_dir is not None
                 else "next to the source file"
             )
+            expected = f"{custom or item.path.stem}{info.extension}"
+            text = (
+                f"Ready — convert to {info.short} · {expected}"
+                if custom is not None
+                else f"Ready — convert to {info.short}"
+            )
             return (
-                f"Ready — convert to {info.short}",
+                text,
                 theme.READY,
-                f"Will be saved as {item.path.stem}{info.extension} {where}. "
+                f"Will be saved as {expected} {where}. "
                 "If that name is taken, a (1), (2)… suffix is added.",
             )
         if item.status is ItemStatus.UP_TO_DATE:
+            tip = (
+                f"{item.path.name} is already in the selected format, so no conversion is needed. "
+                "Edit its Markdown preview to save a changed copy."
+            )
+            if custom is not None:
+                tip += f" If you edit it, the saved copy will be named {custom}{info.extension}."
             return (
                 f"Already {info.label} — kept as is",
                 theme.UP_TO_DATE,
-                f"{item.path.name} is already in the selected format, so no conversion is needed. "
-                "Edit its Markdown preview to save a changed copy.",
+                tip,
             )
         if item.status is ItemStatus.DUPLICATE:
             kept = item.kept_path.name if item.kept_path else "?"
@@ -1759,20 +2063,29 @@ class MainWindow(QMainWindow):
     def _status_for_item(self, item: PlanItem) -> tuple[str, str, str]:
         key = os.path.normcase(str(item.path))
         info = FORMATS[self._target.value]
+        custom = self._output_names.get(key)
         if key in self._edits and item.status in (ItemStatus.READY, ItemStatus.UP_TO_DATE):
             destination = self._destination_for(item.path)
             try:
                 output_path, _renamed = unique_output_path(
-                    item.path, self._target, output_dir=self._output_dir
+                    item.path,
+                    self._target,
+                    output_dir=self._output_dir,
+                    output_stem=custom,
                 )
                 output_name = output_path.name
             except Exception:
-                output_name = f"{item.path.stem}{info.extension}"
+                output_name = f"{custom or item.path.stem}{info.extension}"
             tip = (
                 f"Your edited Markdown will be saved as {output_name} in {destination}. "
                 "The original file is never modified or overwritten."
             )
-            return f"Edited — save as {info.short}", theme.WARNING, tip
+            text = (
+                f"Edited — save as {output_name}"
+                if custom is not None
+                else f"Edited — save as {info.short}"
+            )
+            return text, theme.WARNING, tip
         return self._planned_status(item)
 
     def _ready_like_items(self) -> list[PlanItem]:
@@ -1835,7 +2148,7 @@ class MainWindow(QMainWindow):
             parts.append(f"{bad} unsupported/missing")
         return "  ·  ".join(parts)
 
-    def _refresh_view(self) -> None:
+    def _refresh_view(self, selected_keys_override: list[str] | None = None) -> None:
         plan = build_plan(
             self._paths,
             self._target,
@@ -1846,7 +2159,11 @@ class MainWindow(QMainWindow):
         self._item_by_key = {
             os.path.normcase(str(item.path)): item for item in plan.items
         }
-        selected_keys = set(self._selected_keys())
+        selected_keys = set(
+            self._selected_keys()
+            if selected_keys_override is None
+            else selected_keys_override
+        )
 
         name_font = QFont(self.font())
         name_font.setWeight(QFont.Weight.DemiBold)
@@ -1974,6 +2291,7 @@ class MainWindow(QMainWindow):
             else:
                 self.convert_btn.setToolTip("Add files first")
         self.edit_btn.setEnabled(self._editable_selected_key() is not None)
+        self.rename_btn.setEnabled(self._rename_selected_key() is not None)
         self.remove_btn.setEnabled((not running) and selected)
         self.clear_btn.setEnabled((not running) and has_paths)
         self.drop_zone.setEnabled(not running)
@@ -2354,12 +2672,18 @@ class MainWindow(QMainWindow):
             for item in ready
             if os.path.normcase(str(item.path)) in self._edits
         }
+        output_stems_snapshot = {
+            os.path.normcase(str(item.path)): self._output_names[os.path.normcase(str(item.path))]
+            for item in ready
+            if os.path.normcase(str(item.path)) in self._output_names
+        }
         output_dir = str(self._output_dir) if self._output_dir is not None else None
         worker = ConversionWorker(
             ready_paths,
             target_value,
             output_dir=output_dir,
             edits=edits_snapshot,
+            output_stems=output_stems_snapshot,
             parent=self,
         )
         worker.fileStarted.connect(self._on_file_started)

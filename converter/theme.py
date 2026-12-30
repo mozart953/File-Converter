@@ -415,6 +415,55 @@ QLineEdit#searchInput:disabled {
     color: $disabled_text;
     border-color: $disabled_border;
 }
+QDialog#renameDialog {
+    background-color: $bg;
+}
+QLabel#renameTitle {
+    font-size: 14pt;
+    font-weight: 700;
+    color: $heading;
+}
+QLabel#renameHint {
+    color: $muted;
+    font-size: 9pt;
+}
+QLabel#renameFieldLabel {
+    color: $field;
+    font-size: 9.5pt;
+    font-weight: 600;
+    padding-top: 4px;
+}
+QLineEdit#renameInput {
+    background-color: $input_bg;
+    border: 1px solid $input_border;
+    border-radius: 8px;
+    padding: 8px 11px;
+    color: $input_text;
+    font-size: 10pt;
+    selection-background-color: $selection_bg;
+    selection-color: $text;
+}
+QLineEdit#renameInput:focus {
+    border-color: $focus_border;
+}
+QLabel#renameSuffix {
+    background-color: $panel_bg;
+    color: $muted;
+    border: 1px solid $panel_border;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 9.5pt;
+    font-weight: 600;
+}
+QLabel#renameNote {
+    color: $faint;
+    font-size: 8.5pt;
+}
+QLabel#renameError {
+    color: $error;
+    font-size: 9pt;
+    font-weight: 600;
+}
 QPlainTextEdit#hintBox {
     background-color: $panel_bg;
     border: 1px solid $panel_border;

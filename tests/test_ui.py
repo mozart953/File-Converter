@@ -22,13 +22,14 @@ from PySide6.QtCore import (
     QUrl,
 )
 from PySide6.QtGui import QColor, QDropEvent, QTextCursor
-from PySide6.QtWidgets import QApplication, QFrame, QMessageBox, QScrollArea
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QMessageBox, QScrollArea
 
 from converter import theme
 from converter.core import TargetFormat
 from converter.structure import STYLE_SPECS
 from converter.theme import STYLESHEET
-from converter.ui import DropZone, MainWindow
+from converter.ui import DropZone, MainWindow, RenameDialog
 
 
 def _app() -> QApplication:
@@ -424,7 +425,9 @@ class UiTestCase(UiTestBase):
         self.assertTrue(self.window.convert_btn.isEnabled())
 
         shortcuts = {s.key().toString(): s for s in self.window._shortcuts}
-        self.assertEqual(set(shortcuts), {"Ctrl+O", "Ctrl+E", "Ctrl+Return", "Ctrl+Enter"})
+        self.assertEqual(
+            set(shortcuts), {"Ctrl+O", "Ctrl+E", "F2", "Ctrl+Return", "Ctrl+Enter"}
+        )
 
         self.select_row(0)
         self.assertTrue(self.window.edit_btn.isEnabled())
@@ -2154,6 +2157,8 @@ class SearchExclusionUiTests(UiTestBase):
         self.assertIn("Search", text)
         self.assertIn("Include", text)
         self.assertIn("Skip Selected", text)
+        self.assertIn("Rename…", text)
+        self.assertIn("F2", text)
         self.assertIn("never overwritten", text)
         # Force overflow so scrollability is tested regardless of screen font metrics.
         hint.setPlainText("\n".join(f"Instruction line {number}" for number in range(30)))
@@ -2270,6 +2275,460 @@ class LayoutAndScrollUiTests(UiTestBase):
         self.assertEqual((window.minimumWidth(), window.minimumHeight()), (640, 480))
 
 
+class RenameUiTests(UiTestBase):
+    def _accepted_dialog(self, input_stem: str, output_stem: str) -> mock.MagicMock:
+        dialog = mock.MagicMock()
+        dialog.exec.return_value = QDialog.DialogCode.Accepted
+        dialog.names.return_value = (input_stem, output_stem)
+        return dialog
+
+    def test_rename_dialog_validation_auto_follow_and_locked_extensions(self) -> None:
+        source = self.write("notes.txt", "hello")
+        dialog = RenameDialog(source, TargetFormat.MD)
+        try:
+            self.assertEqual(dialog.objectName(), "renameDialog")
+            self.assertEqual(dialog.input_edit.text(), "notes")
+            self.assertEqual(dialog.output_edit.text(), "notes")
+            self.assertEqual(dialog.input_suffix.text(), ".txt")
+            self.assertEqual(dialog.output_suffix.text(), ".md")
+            dialog.show()
+            self.app.processEvents()
+
+            # Output follows input until the user edits the output field directly.
+            dialog.input_edit.selectAll()
+            QTest.keyClicks(dialog.input_edit, "fresh")
+            self.assertEqual(dialog.input_edit.text(), "fresh")
+            self.assertEqual(dialog.output_edit.text(), "fresh")
+            dialog.output_edit.selectAll()
+            QTest.keyClicks(dialog.output_edit, "custom")
+            self.assertEqual(dialog.output_edit.text(), "custom")
+            dialog.input_edit.selectAll()
+            QTest.keyClicks(dialog.input_edit, "renamed")
+            self.assertEqual(dialog.input_edit.text(), "renamed")
+            self.assertEqual(dialog.output_edit.text(), "custom")
+
+            dialog.input_edit.setText("bad:name")
+            dialog.apply_btn.click()
+            self.app.processEvents()
+            self.assertIsNone(dialog.names())
+            self.assertIn("cannot contain", dialog.error_label.text())
+            self.assertTrue(dialog.isVisible())
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+
+            dialog.input_edit.setText("renamed")
+            dialog.output_edit.setText("CON")
+            dialog.apply_btn.click()
+            self.app.processEvents()
+            self.assertIsNone(dialog.names())
+            self.assertIn("reserved", dialog.error_label.text())
+
+            dialog.output_edit.setText("final report")
+            dialog.apply_btn.click()
+            self.app.processEvents()
+            self.assertEqual(dialog.names(), ("renamed", "final report"))
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        finally:
+            dialog.close()
+
+    def test_rename_dialog_custom_output_initial_and_cancel(self) -> None:
+        source = self.write("Report.docx", "not read by dialog")
+        dialog = RenameDialog(source, "txt", output_stem="Custom")
+        try:
+            self.assertEqual(dialog.input_edit.text(), "Report")
+            self.assertEqual(dialog.output_edit.text(), "Custom")
+            self.assertEqual(dialog.input_suffix.text(), ".docx")
+            self.assertEqual(dialog.output_suffix.text(), ".txt")
+            dialog.show()
+            self.app.processEvents()
+            dialog.input_edit.selectAll()
+            QTest.keyClicks(dialog.input_edit, "New")
+            self.assertEqual(dialog.input_edit.text(), "New")
+            # An existing custom output name does not get overwritten by input edits.
+            self.assertEqual(dialog.output_edit.text(), "Custom")
+            dialog.cancel_btn.click()
+            self.app.processEvents()
+            self.assertIsNone(dialog.names())
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+        finally:
+            dialog.close()
+
+    def test_rename_controls_selection_f2_and_lock_while_running(self) -> None:
+        first = self.write("one.txt", "one")
+        second = self.write("two.txt", "two")
+        self.window._on_files_dropped([str(first), str(second)])
+        self.assertFalse(self.window.rename_btn.isEnabled())
+
+        self.select_row(0)
+        self.assertTrue(self.window.rename_btn.isEnabled())
+        self.window.table.selectAll()
+        self.app.processEvents()
+        self.assertFalse(self.window.rename_btn.isEnabled())
+        self.select_row(0)
+        self.assertTrue(self.window.rename_btn.isEnabled())
+
+        dialog = mock.MagicMock()
+        dialog.exec.return_value = QDialog.DialogCode.Rejected
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog) as cls:
+            QTest.keyClick(self.window.table, Qt.Key.Key_F2)
+            self.app.processEvents()
+            self.assertEqual(cls.call_count, 1)
+            args = cls.call_args[0]
+            self.assertEqual(args[0], first)
+            self.assertIs(args[1], TargetFormat.MD)
+            self.assertIsNone(args[2])
+
+        self.window._worker = mock.Mock()
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertFalse(self.window.rename_btn.isEnabled())
+        with mock.patch("converter.ui.RenameDialog") as cls:
+            self.window._rename_selected()
+            QTest.keyClick(self.window.table, Qt.Key.Key_F2)
+            self.app.processEvents()
+            self.assertFalse(cls.called)
+        self.window._worker = None
+        self.window._refresh_view()
+        self.app.processEvents()
+        self.assertTrue(self.window.rename_btn.isEnabled())
+
+        first.unlink()
+        self.window._refresh_view()
+        self.select_row(self.row_index("one.txt"))
+        self.assertFalse(self.window.rename_btn.isEnabled())
+
+    def test_custom_output_name_before_convert_and_extension_follows_target(self) -> None:
+        source = self.write("notes.txt", "hello")
+        self.window._on_files_dropped([str(source)])
+        self.select_row(0)
+        key = os.path.normcase(str(source))
+
+        dialog = self._accepted_dialog("notes", "Final Report")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog), mock.patch(
+            "converter.ui.QMessageBox.question"
+        ) as ask:
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        self.assertFalse(ask.called)
+        self.assertTrue(source.is_file())
+        self.assertEqual(self.window._output_names[key], "Final Report")
+        self.assertEqual(
+            self.row_for("notes.txt")[2], "Ready — convert to MD · Final Report.md"
+        )
+        self.assertIn(
+            "Will be saved as Final Report.md", self.window.table.item(0, 4).toolTip()
+        )
+        self.assertIn(
+            "Output name for notes.txt set to Final Report.md.",
+            self.window.log_view.toPlainText(),
+        )
+
+        # Switching target keeps the custom base name and changes the extension.
+        self.window._set_target(TargetFormat.DOCX)
+        self.assertEqual(
+            self.row_for("notes.txt")[2], "Ready — convert to DOCX · Final Report.docx"
+        )
+        self.window._set_target(TargetFormat.MD)
+        self.assertEqual(
+            self.row_for("notes.txt")[2], "Ready — convert to MD · Final Report.md"
+        )
+
+        # Entering the default output base name resets the session override.
+        reset_dialog = self._accepted_dialog("notes", "notes")
+        with mock.patch("converter.ui.RenameDialog", return_value=reset_dialog):
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        self.assertNotIn(key, self.window._output_names)
+        self.assertEqual(self.row_for("notes.txt")[2], "Ready — convert to MD")
+        self.assertIn(
+            "Output name for notes.txt reset to default.", self.window.log_view.toPlainText()
+        )
+
+        dialog = self._accepted_dialog("notes", "Final Report")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog):
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        self.assertEqual(
+            (self.root / "Final Report.md").read_text(encoding="utf-8"), "hello\n"
+        )
+        self.assertFalse((self.root / "notes.md").exists())
+        self.assertEqual(self.row_for("notes.txt")[2], "Done → Final Report.md")
+        self.assertIn("Converted notes.txt → Final Report.md", self.window.log_view.toPlainText())
+
+    def test_custom_output_auto_numbers_and_edited_save_uses_it(self) -> None:
+        source = self.write("note.txt", "plain")
+        out = self.root / "out"
+        out.mkdir()
+        (out / "Final.md").write_text("KEEP", encoding="utf-8")
+        self.window._on_files_dropped([str(source)])
+        self.window._set_output_folder(out)
+        self.select_row(0)
+
+        dialog = self._accepted_dialog("note", "Final")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog):
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        self.edit_selected("# Edited body\n")
+        self.assertEqual(self.row_for("note.txt")[2], "Edited — save as Final (1).md")
+        self.assertIn("Final (1).md", self.window.table.item(0, 4).toolTip())
+        self.assertIn(str(out), self.window.table.item(0, 4).toolTip())
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        self.assertEqual((out / "Final.md").read_text(encoding="utf-8"), "KEEP")
+        self.assertEqual(
+            (out / "Final (1).md").read_text(encoding="utf-8"), "# Edited body\n"
+        )
+        self.assertIn(
+            "auto-renamed because Final.md already exists in the output folder",
+            self.window.log_view.toPlainText(),
+        )
+        self.assertEqual(self.row_for("note.txt")[2], "Done → Final (1).md")
+
+    def test_rename_input_renames_disk_file_after_confirmation(self) -> None:
+        old = self.write("old.txt", "hello rename")
+        self.window._on_files_dropped([str(old)])
+        self.select_row(0)
+        dialog = self._accepted_dialog("new name", "new name")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog), mock.patch(
+            "converter.ui.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ) as ask, mock.patch("converter.ui.QMessageBox.warning") as warn:
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        self.assertTrue(ask.called)
+        prompt = ask.call_args[0][2]
+        self.assertIn("old.txt", prompt)
+        self.assertIn("new name.txt", prompt)
+        self.assertIn("actual file on disk", prompt)
+        self.assertFalse(warn.called)
+
+        new = self.root / "new name.txt"
+        new_key = os.path.normcase(str(new))
+        self.assertFalse(old.exists())
+        self.assertTrue(new.is_file())
+        self.assertEqual(new.read_text(encoding="utf-8"), "hello rename")
+        self.assertEqual(self.window._paths, [str(new)])
+        self.assertEqual(self.window._selected_keys(), [new_key])
+        self.assertNotIn(os.path.normcase(str(old)), self.window._item_by_key)
+        self.assertIn(new_key, self.window._item_by_key)
+        self.assertEqual(self.row_for("new name.txt")[2], "Ready — convert to MD")
+        self.assertNotIn(new_key, self.window._output_names)
+        self.assertIn(
+            "Renamed input old.txt → new name.txt.", self.window.log_view.toPlainText()
+        )
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        self.assertTrue((self.root / "new name.md").is_file())
+        self.assertEqual(self.row_for("new name.txt")[2], "Done → new name.md")
+
+    def test_input_rename_cancel_and_failure_leave_state_untouched(self) -> None:
+        old = self.write("old.txt", "old")
+        taken = self.write("taken.txt", "KEEP")
+        self.window._on_files_dropped([str(old)])
+        self.select_row(0)
+        old_key = os.path.normcase(str(old))
+
+        def run_dialog(input_stem: str) -> None:
+            dialog = self._accepted_dialog(input_stem, "Custom")
+            with mock.patch("converter.ui.RenameDialog", return_value=dialog):
+                self.window.rename_btn.click()
+                self.app.processEvents()
+
+        with mock.patch(
+            "converter.ui.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Cancel,
+        ) as ask:
+            run_dialog("new")
+            self.assertTrue(ask.called)
+        self.assertTrue(old.is_file())
+        self.assertFalse((self.root / "new.txt").exists())
+        self.assertNotIn(old_key, self.window._output_names)
+        self.assertEqual(self.window._paths, [str(old)])
+        self.assertEqual(self.row_for("old.txt")[2], "Ready — convert to MD")
+
+        with mock.patch(
+            "converter.ui.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ), mock.patch("converter.ui.QMessageBox.warning") as warn:
+            run_dialog("taken")
+            self.assertTrue(warn.called)
+            self.assertIn("already exists", warn.call_args[0][2])
+        self.assertTrue(old.is_file())
+        self.assertEqual(taken.read_text(encoding="utf-8"), "KEEP")
+        self.assertEqual(self.window._paths, [str(old)])
+        self.assertNotIn(old_key, self.window._output_names)
+        self.assertEqual(self.row_for("old.txt")[2], "Ready — convert to MD")
+        self.assertIn("Could not rename old.txt", self.window.log_view.toPlainText())
+
+    def test_input_rename_remaps_editor_edits_previews_and_suggestions(self) -> None:
+        old = self.write("draft.txt", "plain text")
+        self.window._on_files_dropped([str(old)])
+        self.open_editor("draft.txt")
+        self.edit_selected("# Edited\n\nBody\n")
+        old_key = os.path.normcase(str(old))
+        self.assertIn(old_key, self.window._edits)
+        self.assertIn(old_key, self.window._previews)
+        self.window._suggestion_meta[old_key] = ("# Suggested\n", ["note"])
+
+        dialog = self._accepted_dialog("final", "final")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog), mock.patch(
+            "converter.ui.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            self.window._rename_selected()
+            self.app.processEvents()
+
+        new = self.root / "final.txt"
+        new_key = os.path.normcase(str(new))
+        self.assertTrue(new.is_file())
+        self.assertFalse(old.exists())
+        self.assertNotIn(old_key, self.window._edits)
+        self.assertNotIn(old_key, self.window._previews)
+        self.assertNotIn(old_key, self.window._suggestion_meta)
+        self.assertEqual(self.window._edits[new_key], "# Edited\n\nBody\n")
+        self.assertIn(new_key, self.window._previews)
+        self.assertEqual(self.window._suggestion_meta[new_key], ("# Suggested\n", ["note"]))
+        self.assertEqual(self.window._editor_key, new_key)
+        self.assertEqual(self.window._editor_loaded_key, new_key)
+        self.assertTrue(self.window.editor_window.isVisible())
+        self.assertEqual(self.window.editor_window.file_label.text(), "final.txt")
+        self.assertEqual(self.window.editor_window.path_label.text(), str(new))
+        self.assertEqual(self.editor().toPlainText(), "# Edited\n\nBody\n")
+        self.assertEqual(self.row_for("final.txt")[2], "Edited — save as MD")
+
+        ok, failed = self.convert_and_wait()
+        self.assertEqual((ok, failed), (1, 0))
+        self.assertEqual(
+            (self.root / "final.md").read_text(encoding="utf-8"), "# Edited\n\nBody\n"
+        )
+
+    def test_input_rename_remaps_exclusion_and_rebuilds_duplicate_plan(self) -> None:
+        report_txt = self.write("Report.txt", "plain report")
+        report_md = self.write("Report.md", "# Report\n")
+        self.window._on_files_dropped([str(report_txt), str(report_md)])
+        self.assertIn(
+            "Skipped — duplicate name (kept Report.md)", self.row_for("Report.txt")[2]
+        )
+        self.select_row(self.row_index("Report.txt"))
+
+        dialog = self._accepted_dialog("Unique", "Unique")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog), mock.patch(
+            "converter.ui.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        self.assertEqual(self.row_for("Unique.txt")[2], "Ready — convert to MD")
+        self.assertEqual(self.row_for("Report.md")[2], "Already Markdown — kept as is")
+        self.assertTrue((self.root / "Unique.txt").is_file())
+        self.assertFalse(report_txt.exists())
+        self.assertIn("1 ready", self.window.count_label.text())
+        self.assertNotIn("duplicate", self.window.count_label.text().lower())
+
+        hold = self.write("Hold.txt", "hold")
+        self.window._on_files_dropped([str(hold)])
+        self.select_row(self.row_index("Hold.txt"))
+        self.window.skip_selected_btn.click()
+        self.app.processEvents()
+        hold_key = os.path.normcase(str(hold))
+        self.assertIn(hold_key, self.window._excluded)
+        self.assertTrue(self.window.rename_btn.isEnabled())
+
+        dialog = self._accepted_dialog("Later", "Custom Output")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog), mock.patch(
+            "converter.ui.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        later = self.root / "Later.txt"
+        later_key = os.path.normcase(str(later))
+        self.assertTrue(later.is_file())
+        self.assertFalse(hold.exists())
+        self.assertNotIn(hold_key, self.window._excluded)
+        self.assertIn(later_key, self.window._excluded)
+        self.assertEqual(self.window._output_names[later_key], "Custom Output")
+        self.assertEqual(self.row_for("Later.txt")[2], "Skipped — excluded by you")
+        self.assertNotIn(hold_key, self.window._output_names)
+
+        self.window.include_selected_btn.click()
+        self.app.processEvents()
+        self.assertEqual(
+            self.row_for("Later.txt")[2], "Ready — convert to MD · Custom Output.md"
+        )
+
+    def test_case_only_input_rename_updates_spelling_and_selection(self) -> None:
+        old = self.write("MiXeD.txt", "case")
+        self.window._on_files_dropped([str(old)])
+        self.select_row(0)
+        key = os.path.normcase(str(old))
+        dialog = self._accepted_dialog("mixed", "mixed")
+        with mock.patch("converter.ui.RenameDialog", return_value=dialog), mock.patch(
+            "converter.ui.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            self.window.rename_btn.click()
+            self.app.processEvents()
+        new = self.root / "mixed.txt"
+        self.assertEqual(
+            sorted(p.name for p in self.root.iterdir() if p.suffix == ".txt"),
+            ["mixed.txt"],
+        )
+        self.assertEqual(self.window._paths, [str(new)])
+        self.assertEqual(self.window._selected_keys(), [key])
+        self.assertEqual(self.row_for("mixed.txt")[2], "Ready — convert to MD")
+        self.assertEqual(self.row_for("mixed.txt")[1], str(self.root))
+        self.assertNotIn(key, self.window._output_names)
+
+    def test_custom_output_names_are_session_only_and_clear_on_remove_clear_restart(self) -> None:
+        source = self.write("session.txt", "x")
+        key = os.path.normcase(str(source))
+
+        def set_custom() -> None:
+            dialog = self._accepted_dialog("session", "Custom")
+            with mock.patch("converter.ui.RenameDialog", return_value=dialog):
+                self.window.rename_btn.click()
+                self.app.processEvents()
+
+        self.window._on_files_dropped([str(source)])
+        self.select_row(0)
+        set_custom()
+        self.assertEqual(self.window._output_names.get(key), "Custom")
+        self.assertEqual(self.row_for("session.txt")[2], "Ready — convert to MD · Custom.md")
+
+        self.window.remove_btn.click()
+        self.app.processEvents()
+        self.assertEqual(self.window.table.rowCount(), 0)
+        self.assertEqual(self.window._output_names, {})
+        self.window._on_files_dropped([str(source)])
+        self.assertEqual(self.window._output_names, {})
+        self.assertEqual(self.row_for("session.txt")[2], "Ready — convert to MD")
+
+        self.select_row(0)
+        set_custom()
+        self.assertEqual(self.window._output_names[key], "Custom")
+        self.window.clear_btn.click()
+        self.app.processEvents()
+        self.assertEqual(self.window._output_names, {})
+
+        self.window._on_files_dropped([str(source)])
+        self.select_row(0)
+        set_custom()
+        self.assertEqual(self.window._output_names[key], "Custom")
+        restored = MainWindow(settings=self._new_settings())
+        try:
+            restored._on_files_dropped([str(source)])
+            self.assertEqual(restored._output_names, {})
+            self.assertEqual(restored.table.item(0, 4).text(), "Ready — convert to MD")
+        finally:
+            restored._edits.clear()
+            restored.close()
+        self.app.processEvents()
+
+
 class ThemeUiTests(UiTestBase):
     def test_light_and_dark_stylesheets_and_palettes_are_complete(self) -> None:
         light = theme.stylesheet_for("light")
@@ -2284,6 +2743,8 @@ class ThemeUiTests(UiTestBase):
             self.assertIn("QScrollArea#mainScroll", sheet)
             self.assertIn("QPlainTextEdit#markdownEditor", sheet)
             self.assertIn("QTableWidget#fileTable", sheet)
+            self.assertIn("QDialog#renameDialog", sheet)
+            self.assertIn("QLineEdit#renameInput", sheet)
             self.assertIn("QToolTip", sheet)
         self.assertIn("#F4F6FB", light)
         self.assertIn("#FFFFFF", light)

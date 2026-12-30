@@ -21,7 +21,9 @@ from converter.core import (
     convert_file,
     format_for_path,
     markdown_preview,
+    rename_source_file,
     unique_output_path,
+    validate_base_name,
 )
 from converter.text_conversion import md_to_text, read_text_file
 
@@ -265,6 +267,88 @@ class PlanTests(TempDirTestCase):
                 self.assertEqual(plan.ready, [])
 
 
+class RenameTests(TempDirTestCase):
+    def test_validate_base_name_accepts_and_trims_safe_names(self) -> None:
+        for raw, expected in (
+            ("Notes", "Notes"),
+            ("  My Report  ", "My Report"),
+            ("v1.2 final", "v1.2 final"),
+            ("Résumé — final", "Résumé — final"),
+            ("  spaced  ", "spaced"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(validate_base_name(raw), expected)
+
+    def test_validate_base_name_rejects_invalid_windows_names(self) -> None:
+        invalid = [
+            "",
+            "   ",
+            ".",
+            "..",
+            "name.",
+            "bad/name",
+            "bad\\name",
+            "bad:name",
+            "bad*name",
+            "bad?name",
+            'bad"name',
+            "bad<name",
+            "bad>name",
+            "bad|name",
+            "bad\nname",
+            "bad\tname",
+            "A" * 201,
+        ]
+        reserved = [
+            "CON",
+            "con.txt",
+            "PrN",
+            "nul",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "CONOUT$",
+        ]
+        for bad in invalid + reserved:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConversionError):
+                    validate_base_name(bad)
+
+    def test_rename_source_file_keeps_suffix_and_never_overwrites(self) -> None:
+        source = self.write("Old.TXT", "content")
+        taken = self.write("taken.TXT", "KEEP")
+
+        with self.assertRaises(ConversionError) as ctx:
+            rename_source_file(source, "taken")
+        self.assertIn("already exists", str(ctx.exception))
+        self.assertTrue(source.is_file())
+        self.assertEqual(taken.read_text(encoding="utf-8"), "KEEP")
+
+        with self.assertRaises(ConversionError):
+            rename_source_file(source, "bad:name")
+
+        same = rename_source_file(source, "Old")
+        self.assertEqual(same, source)
+
+        renamed = rename_source_file(source, "New Name")
+        self.assertEqual(renamed, self.root / "New Name.TXT")
+        self.assertFalse(source.exists())
+        self.assertEqual(renamed.read_text(encoding="utf-8"), "content")
+
+        with self.assertRaises(ConversionError):
+            rename_source_file(self.root / "gone.TXT", "anything")
+
+    def test_rename_source_file_allows_case_only_rename(self) -> None:
+        source = self.write("Case.TXT", "case")
+        renamed = rename_source_file(source, "case")
+        self.assertEqual(renamed, self.root / "case.TXT")
+        self.assertEqual(renamed.read_text(encoding="utf-8"), "case")
+        self.assertEqual(
+            sorted(entry.name for entry in self.root.iterdir()), ["case.TXT"]
+        )
+
+
 class OutputNamingTests(TempDirTestCase):
     def test_unique_output_path_increments(self) -> None:
         source = self.write("notes.txt", "hello")
@@ -278,9 +362,27 @@ class OutputNamingTests(TempDirTestCase):
         self.assertTrue(renamed2)
 
         out2.write_text("existing", encoding="utf-8")
-        out3, renamed3 = unique_output_path(source, TargetFormat.MD)
+        out3, renamed3 = unique_output_path(source, "md")
         self.assertEqual(out3.name, "notes (2).md")
         self.assertTrue(renamed3)
+
+    def test_unique_output_path_custom_stem_follows_target_and_auto_numbers(self) -> None:
+        source = self.write("notes.txt", "hello")
+        out, renamed = unique_output_path(source, "md", output_stem=" Custom Report ")
+        self.assertEqual(out, self.root / "Custom Report.md")
+        self.assertFalse(renamed)
+
+        out.write_text("KEEP", encoding="utf-8")
+        out2, renamed2 = unique_output_path(source, "docx", output_stem="Custom Report")
+        self.assertEqual(out2, self.root / "Custom Report.docx")
+        self.assertFalse(renamed2)
+
+        out3, renamed3 = unique_output_path(source, "md", output_stem="Custom Report")
+        self.assertEqual(out3, self.root / "Custom Report (1).md")
+        self.assertTrue(renamed3)
+
+        with self.assertRaises(ConversionError):
+            unique_output_path(source, "md", output_stem="bad/name")
 
 
 class TextConversionTests(TempDirTestCase):
@@ -629,6 +731,24 @@ class OutputFolderTests(TempDirTestCase):
         self.assertIn("Second", "\n".join(p.text for p in Document(str(result.output)).paragraphs))
         self.assertFalse((source.parent / "note.docx").exists())
 
+    def test_custom_output_stem_follows_target_and_auto_numbers_in_folder(self) -> None:
+        source = self.write("src/notes.txt", "Hello custom")
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        (out_dir / "Report.md").write_text("KEEP", encoding="utf-8")
+
+        md_result = convert_file(source, "md", output_dir=out_dir, output_stem="Report")
+        self.assertEqual(md_result.output, out_dir / "Report (1).md")
+        self.assertTrue(md_result.renamed)
+        self.assertEqual((out_dir / "Report.md").read_text(encoding="utf-8"), "KEEP")
+        self.assertEqual(md_result.output.read_text(encoding="utf-8"), "Hello custom\n")
+        self.assertFalse((source.parent / "Report.md").exists())
+
+        docx_result = convert_file(source, "docx", output_dir=out_dir, output_stem="Report")
+        self.assertEqual(docx_result.output, out_dir / "Report.docx")
+        self.assertFalse(docx_result.renamed)
+        self.assertFalse((source.parent / "Report.docx").exists())
+
     def test_missing_or_invalid_output_folder_raises(self) -> None:
         source = self.write("notes.txt", "x")
         missing = self.root / "missing"
@@ -826,6 +946,37 @@ class MarkdownPreviewAndEditTests(TempDirTestCase):
         self.assertIn("Body bold words.", text)
         self.assertNotIn("#", text)
         self.assertNotIn("**", text)
+
+    def test_edited_markdown_and_assets_use_custom_output_stem(self) -> None:
+        source = self.write("notes.txt", "original")
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        (out_dir / "Final Report.md").write_text("KEEP", encoding="utf-8")
+        result = convert_file(
+            source,
+            "md",
+            output_dir=out_dir,
+            markdown_text="# Custom output\n",
+            output_stem="Final Report",
+        )
+        self.assertEqual(result.output, out_dir / "Final Report (1).md")
+        self.assertTrue(result.renamed)
+        self.assertEqual((out_dir / "Final Report.md").read_text(encoding="utf-8"), "KEEP")
+        self.assertEqual(result.output.read_text(encoding="utf-8"), "# Custom output\n")
+
+        docx_path = self._docx_with_image()
+        preview, _ = markdown_preview(docx_path)
+        asset_result = convert_file(
+            docx_path,
+            "md",
+            output_dir=out_dir,
+            markdown_text=preview + "\nEdited.\n",
+            output_stem="My Report",
+        )
+        self.assertEqual(asset_result.output, out_dir / "My Report.md")
+        self.assertTrue((out_dir / "My Report_files" / "image1.png").is_file())
+        text = asset_result.output.read_text(encoding="utf-8")
+        self.assertIn(f"]({quote('My Report_files/image1.png', safe='/')})", text)
 
 
 if __name__ == "__main__":
